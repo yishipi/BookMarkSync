@@ -36,10 +36,10 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
     if (raw.root) continue;
     const id = state.bindings[raw.id];
     if (!id || occupied.has(id)) continue;
-    const old = previous?.[id];
+    const old = previous && Object.hasOwn(previous, id) ? previous[id] : undefined;
     const recycledId = old?.nativeId === raw.id && old.dateAdded > 0 && raw.dateAdded > 0 &&
       old.dateAdded !== raw.dateAdded && (old.title !== raw.title || old.url !== raw.url);
-    if (state.records[id]?.kind.value !== raw.kind || recycledId) continue;
+    if (!Object.hasOwn(state.records, id) || state.records[id].kind.value !== raw.kind || recycledId) continue;
     reserved.set(raw.id, id);
     occupied.add(id);
   }
@@ -86,7 +86,7 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
   const held = new Set();
   if (previous) {
     for (const [id, node] of Object.entries(previous)) {
-      if (!ROOTS.includes(id) && !local[id] && !availableRoots.has(node.rootNativeId) && !previousVirtualRoots.has(node.rootNativeId)) {
+      if (!ROOTS.includes(id) && !Object.hasOwn(local, id) && !availableRoots.has(node.rootNativeId) && !previousVirtualRoots.has(node.rootNativeId)) {
         local[id] = node;
         bindings[node.nativeId] = id;
         held.add(id);
@@ -124,13 +124,13 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
   }
 
   for (const [id, node] of Object.entries(local)) {
-    const old = previous?.[id];
+    const old = previous && Object.hasOwn(previous, id) ? previous[id] : undefined;
     if (ROOTS.includes(id)) {
       const children = captureChildren(id, node, old);
       if (children) changeFields(state, id, { children }, now);
       continue;
     }
-    const record = state.records[id];
+    const record = Object.hasOwn(state.records, id) ? state.records[id] : undefined;
     if (!record) {
       changeFields(state, id, {
         kind: node.kind, title: node.title, url: node.url, parent: node.parent,
@@ -154,9 +154,9 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
   }
   if (previous) {
     for (const [id, old] of Object.entries(previous)) {
-      if (ROOTS.includes(id) || local[id] || !state.records[id]) continue;
+      if (ROOTS.includes(id) || Object.hasOwn(local, id) || !Object.hasOwn(state.records, id)) continue;
       // Deletions executed by an interrupted apply are not a new local operation.
-      if (!expected || expected.nodes[id]) changeFields(state, id, { deleted: true }, now);
+      if (!expected || Object.hasOwn(expected.nodes, id)) changeFields(state, id, { deleted: true }, now);
     }
   }
   state.bindings = bindings;

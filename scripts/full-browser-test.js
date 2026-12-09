@@ -19,6 +19,7 @@ const executables = {
   Edge: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
 };
 const browsers = [];
+const selections = [];
 const evidence = { startedAt: new Date().toISOString(), run, authorization: 'Only isolated test profiles: pre-seeded persistent read/write grant; actual directory handle acquired through CDP drag/drop. Native permission dialog is not automated.', checks: [] };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const checked = name => { evidence.checks.push(name); console.log(`PASS ${name}`); };
@@ -133,8 +134,16 @@ try {
     assert.equal(selection.permission, 'granted');
     assert.equal(await browser.evaluate(`(async()=>{const {database}=await import('./lib/storage.js');return !!(await database.get('directory'))})()`), false);
     await browser.evaluate(`chrome.bookmarks.create({parentId:'1',title:'${name} 初始书签',url:'https://${name.toLowerCase()}.example/initial'})`);
-    assert.equal((await command(browser, 'configure', { settings: { directoryKey: selection.directoryKey, label: name, intervalSeconds: 30 } })).status.phase, 'preview');
-    await browser.evaluate(`(async()=>{const {database}=await import('./lib/storage.js');await database.remove(${JSON.stringify(selection.directoryKey)})})()`);
+    selections.push({ browser, name, directoryKey: selection.directoryKey });
+  }
+  const previews = await Promise.all(selections.map(({ browser, name, directoryKey }) =>
+    command(browser, 'configure', { settings: { directoryKey, label: name, intervalSeconds: 30,
+      connection: 'single', workspaceName: '初始名称' } })));
+  assert.ok(previews.every(view => view.status.phase === 'preview'));
+  assert.equal(previews[0].config.workspace.id, previews[1].config.workspace.id);
+  checked('Chrome 与 Edge 同时初始化空目录，使用同一工作区标识');
+  for (const { browser, name, directoryKey } of selections) {
+    await browser.evaluate(`(async()=>{const {database}=await import('./lib/storage.js');await database.remove(${JSON.stringify(directoryKey)})})()`);
     await screenshot(browser, `${name}-preview`);
     await command(browser, 'enable');
     checked(`${name} 真正目录句柄、IndexedDB 保存、预览、启用及磁盘写入`);
@@ -145,6 +154,69 @@ try {
   assert.equal((await find(edge, 'https://chrome.example/initial')).length, 1);
   checked('真实 Chrome / Edge 首次双向合并，无重复');
   assert.equal((await command(chrome, 'status')).bookmarks, 2, '测试配置不能自动导入真实浏览器数据');
+  await waitFor(async () => await edge.evaluate(`document.getElementById('workspace-label').value === '初始名称'`), 'stale settings form loaded');
+  const workspaceId = previews[0].config.workspace.id;
+  await command(chrome, 'configure', { settings: { label: 'Chrome', intervalSeconds: 30, expectedWorkspaceId: workspaceId,
+    workspaceName: '新名称', updateWorkspaceName: true } });
+  await edge.evaluate(`(async () => {
+    document.getElementById('interval').value = '60';
+    await document.getElementById('save').onclick();
+  })()`);
+  const edgeSettings = (await command(edge, 'status')).config;
+  assert.equal(edgeSettings.intervalSeconds, 60);
+  assert.equal(edgeSettings.workspace.name, '新名称');
+  assert.equal(JSON.parse(await readFile(path.join(shared, 'BookMarkSync.workspace.json'), 'utf8')).name, '新名称');
+  await edge.evaluate(`(async () => {
+    document.getElementById('workspace-label').value = '手动改名';
+    document.getElementById('interval').value = '30';
+    await document.getElementById('save').onclick();
+  })()`);
+  assert.equal(JSON.parse(await readFile(path.join(shared, 'BookMarkSync.workspace.json'), 'utf8')).name, '手动改名');
+  checked('旧设置页保存间隔保留远端新名称，主动改名正常写入');
+  await chrome.evaluate(`(async () => {
+    const { database, DirectoryExchange } = await import('./lib/storage.js');
+    const handle = await database.get('directory');
+    const exchange = new DirectoryExchange(handle, 'healthy-fixture');
+    const target = await exchange.workspace({ create: true, name: '健康工作区' });
+    await exchange.write('replica-fixture-actor.json', { schema: 1, workspace: target.id, writer: 'fixture-actor',
+      label: 'Chrome', vector: {}, records: {} });
+    const marker = await handle.getFileHandle('BookMarkSync.hub.json');
+    const stream = await marker.createWritable();
+    await stream.close();
+    await document.getElementById('switch-workspace').onclick();
+  })()`);
+  const hubPicker = await chrome.evaluate(`document.getElementById('picker-list').innerText`);
+  assert.match(hubPicker, /BookMarkSync\.hub\.json（暂不可用）/);
+  assert.match(hubPicker, /健康工作区/);
+  const cancelled = await chrome.evaluate(`(async () => {
+    const label = document.getElementById('label');
+    const original = window.confirm;
+    const prior = label.value;
+    let confirmations = 0;
+    try {
+      window.confirm = () => { confirmations++; return false; };
+      await [...document.querySelectorAll('#picker-list button')].find(button => button.textContent === '加入此工作区').onclick();
+      return { prior, after: label.value, confirmations };
+    } finally { window.confirm = original; }
+  })()`);
+  assert.equal(cancelled.confirmations, 1);
+  assert.equal(cancelled.prior, 'Chrome');
+  assert.equal(cancelled.after, cancelled.prior);
+  assert.equal((await command(chrome, 'status')).config.workspace.id, workspaceId);
+  checked('取消切换到建议重命名的工作区后，原连接和名称表单保持原值');
+  await chrome.evaluate(`(async () => {
+    await document.getElementById('picker-cancel').onclick();
+    const { database } = await import('./lib/storage.js');
+    const handle = await database.get('directory');
+    const workspaces = await handle.getDirectoryHandle('workspaces');
+    const child = await workspaces.getDirectoryHandle('healthy-fixture');
+    await child.removeEntry('replica-fixture-actor.json');
+    await child.removeEntry('BookMarkSync.workspace.json');
+    await workspaces.removeEntry('healthy-fixture');
+    await handle.removeEntry('workspaces');
+    await handle.removeEntry('BookMarkSync.hub.json');
+  })()`);
+  checked('真实设置页单独显示损坏的 Hub 标识，并保留健康工作区入口');
   await screenshot(chrome, 'Chrome-ready');
   await screenshot(edge, 'Edge-mobile', 390);
   await screenshot(edge, 'Edge-dark', 1200, true);

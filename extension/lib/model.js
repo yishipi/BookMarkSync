@@ -1,4 +1,6 @@
 import { mergeChildOrder, sameOrder } from './sibling-order.js';
+import { expandCausality, packCausality, unpackCausality } from './causal-codec.js';
+import { causalContext, changeContext, equalContexts, expandContext, isCausalContext, seenSequence } from './causal-context.js';
 
 export const SCHEMA = 1;
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -6,12 +8,13 @@ export const ROOTS = ['root:toolbar', 'root:other', 'root:mobile'];
 export const FIELDS = ['kind', 'title', 'url', 'parent', 'children', 'deleted'];
 const ID = /^(?:root:(?:toolbar|other|mobile)|[a-zA-Z0-9_-]{8,100})$/;
 const validId = value => typeof value === 'string' && ID.test(value) && !['__proto__', 'constructor', 'prototype'].includes(value);
+const localContexts = new WeakMap();
 
 export function freshState(actor = crypto.randomUUID()) {
   return {
     schema: SCHEMA, actor, clock: { time: 0, tick: 0 }, vector: {}, records: {},
-    bindings: {}, observed: null, pendingApply: null, conflicts: [], resolvedConflicts: [], publishedHash: '',
-    config: { enabled: false, intervalSeconds: 30, label: '', workspace: null },
+    bindings: {}, observed: null, pendingApply: null, conflicts: [], resolvedConflicts: [], publishedHash: '', publishedSeq: 0,
+    config: { enabled: false, intervalSeconds: 30, label: '', workspace: null, workspaceSlug: null },
     status: { phase: 'setup', message: '请选择两端共同使用的本地目录。', lastSync: null },
   };
 }
@@ -39,21 +42,63 @@ export function compareStamp(a, b) {
 // Never use the browser UI locale to order replicated identifiers.
 function compareText(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
 
+// Pre-1.1 Profile copies can issue the same stamp for different edits.
+function compareRegister(a, b, compared) {
+  return compareStamp(a.stamp, b.stamp) ||
+    (!sameValue(a.value, b.value) && compareText(stableStringify(a.value), stableStringify(b.value))) ||
+    (equalContexts(a.seen, b.seen, compared) ? 0 :
+      compareText(stableStringify(expandContext(a.seen)), stableStringify(expandContext(b.seen)))) ||
+    compareText(stableStringify(a.orderSeen) || '', stableStringify(b.orderSeen) || '');
+}
+
+function sameValue(a, b) {
+  return a === b || (Array.isArray(a) && Array.isArray(b) && sameOrder(a, b));
+}
+
+// A legacy Profile copy can reuse a version number even if its clock differs.
+function versionCollision(a, b) {
+  return a.stamp.actor === b.stamp.actor && a.stamp.seq === b.stamp.seq && !sameValue(a.value, b.value);
+}
+
+function copyRegister(register) {
+  const seen = isCausalContext(register.seen) ? register.seen : causalContext(register.seen);
+  const copy = { ...register, seen, stamp: { ...register.stamp }, value: structuredClone(register.value) };
+  if (register.versions) copy.versions = register.versions.map(copyRegister);
+  return copy;
+}
+
+export function snapshotRecords(records) {
+  return Object.fromEntries(Object.entries(records).map(([id, record]) => [id,
+    Object.fromEntries(Object.entries(record).map(([field, register]) => [field, copyRegister(register)])),
+  ]));
+}
+
 function nextRegister(state, value, now) {
+  const actor = state.editActor || state.actor;
   const time = Math.max(now, state.clock.time);
   const tick = time === state.clock.time ? state.clock.tick + 1 : 0;
-  const seq = (state.vector[state.actor] || 0) + 1;
-  const seen = { ...state.vector };
+  const seq = (Object.hasOwn(state.vector, actor) ? state.vector[actor] : 0) + 1;
+  const seen = localContexts.get(state) || causalContext(state.vector);
   state.clock = { time, tick };
-  state.vector[state.actor] = seq;
-  return { value: structuredClone(value), stamp: { time, tick, actor: state.actor, seq }, seen };
+  state.vector[actor] = seq;
+  localContexts.set(state, changeContext(seen, actor, seq));
+  return { value: structuredClone(value), stamp: { time, tick, actor, seq }, seen };
 }
 
 export function changeFields(state, id, values, now = Date.now()) {
-  const record = state.records[id] ||= {};
+  if (!Object.hasOwn(state.records, id)) state.records[id] = {};
+  const record = state.records[id];
   for (const [field, value] of Object.entries(values)) {
-    if (stableStringify(record[field]?.value) === stableStringify(value)) continue;
-    record[field] = nextRegister(state, value, now);
+    const previous = record[field];
+    if (sameValue(previous?.value, value)) continue;
+    const register = nextRegister(state, value, now);
+    if (state.editActor && field === 'children' && (ROOTS.includes(id) || record.kind?.value === 'folder')) {
+      // Retain the exact legacy orders observed by an edit. Its vector alone
+      // cannot distinguish two copies that used the same actor and sequence.
+      const bases = previous ? previous.versions || [previous] : [];
+      register.orderSeen = [...new Set(bases.flatMap(base => base.orderSeen || [valueFingerprint(base.value)]))].sort();
+    }
+    record[field] = register;
   }
 }
 
@@ -63,29 +108,42 @@ export function values(record) {
 
 function concurrent(a, b) {
   return a.stamp.actor !== b.stamp.actor &&
-    (a.seen[b.stamp.actor] || 0) < b.stamp.seq &&
-    (b.seen[a.stamp.actor] || 0) < a.stamp.seq;
+    (seenSequence(a.seen, b.stamp.actor) || 0) < b.stamp.seq &&
+    (seenSequence(b.seen, a.stamp.actor) || 0) < a.stamp.seq;
+}
+
+function observesOrder(version, candidate) {
+  if ((seenSequence(version.seen, candidate.stamp.actor) || 0) < candidate.stamp.seq) return false;
+  if (candidate.orderSeen) return true;
+  if (version.orderSeen) return version.orderSeen.includes(valueFingerprint(candidate.value));
+  // A pre-upgrade edit has no exact evidence. If it lacks any child from
+  // this legacy order, retain the candidate's positions for those children.
+  const represented = new Set(version.value);
+  return candidate.value.every(id => represented.has(id));
 }
 
 // Keep one independent edit per writer until a later folder edit has observed
 // it. Recomputing from these original lists makes intermediate replicas safe
 // to forward: a previously chosen tie is never mistaken for a user's drag.
-function activeOrderVersions(versions) {
+function activeOrderVersions(versions, compared) {
   const latest = new Map();
-  const seen = new Map();
   for (const version of versions) {
     const { actor, seq } = version.stamp;
-    if (!latest.has(actor) || latest.get(actor).stamp.seq < seq) latest.set(actor, version);
-    for (const [writer, through] of Object.entries(version.seen)) {
-      seen.set(writer, Math.max(seen.get(writer) || 0, through));
+    const alternatives = latest.get(actor);
+    if (!alternatives || alternatives[0].stamp.seq < seq) {
+      latest.set(actor, [version]);
+    } else if (alternatives[0].stamp.seq === seq) {
+      const index = alternatives.findIndex(other => !versionCollision(version, other));
+      if (index < 0) alternatives.push(version);
+      else if (compareRegister(version, alternatives[index], compared) > 0) alternatives[index] = version;
     }
   }
-  return [...latest.values()].filter(version => version.stamp.seq > (seen.get(version.stamp.actor) || 0))
-    .sort((a, b) => compareText(a.stamp.actor, b.stamp.actor));
+  return [...latest.values()].flat().filter(candidate => !versions.some(version => observesOrder(version, candidate)))
+    .sort((a, b) => compareText(a.stamp.actor, b.stamp.actor) || compareRegister(a, b, compared));
 }
 
-function combinedOrder(versions) {
-  const winner = versions.reduce((a, b) => compareStamp(a.stamp, b.stamp) > 0 ? a : b);
+function combinedOrder(versions, compared) {
+  const winner = versions.reduce((a, b) => compareRegister(a, b, compared) > 0 ? a : b);
   const otherIds = new Set();
   for (const version of versions) {
     if (version === winner) continue;
@@ -98,49 +156,70 @@ function combinedOrder(versions) {
   return { ...winner, value, versions };
 }
 
-function mergeFolderOrder(left, right) {
-  if (!left.versions && !right.versions && !concurrent(left, right)) {
-    return compareStamp(left.stamp, right.stamp) >= 0 ? left : right;
+function mergeFolderOrder(left, right, compared) {
+  if (!left.versions && !right.versions && !versionCollision(left, right)) {
+    if (left.stamp.actor === right.stamp.actor) return compareRegister(left, right, compared) >= 0 ? left : right;
+    if (observesOrder(left, right)) return left;
+    if (observesOrder(right, left)) return right;
   }
-  const active = activeOrderVersions([...(left.versions || [left]), ...(right.versions || [right])]);
+  const active = activeOrderVersions([...(left.versions || [left]), ...(right.versions || [right])], compared);
   if (!active.length) throw new Error('目录排序的因果版本互相矛盾。');
   if (active.length === 1) return active[0];
   for (const existing of [left, right]) {
     if (existing.versions?.length === active.length &&
-      active.every((v, i) => compareStamp(v.stamp, existing.versions[i].stamp) === 0)) return existing;
+      active.every((v, i) => compareRegister(v, existing.versions[i], compared) === 0)) return existing;
   }
-  return combinedOrder(active);
+  return combinedOrder(active, compared);
+}
+
+function conflictPrefix(id, field, stamp) {
+  return `${id}:${field}:${stamp.actor}:${stamp.seq}`;
+}
+
+function valueFingerprint(value) {
+  let hash = 0xcbf29ce484222325n;
+  for (const char of stableStringify(value)) hash = BigInt.asUintN(64, (hash ^ BigInt(char.codePointAt(0))) * 0x100000001b3n);
+  return hash.toString(16);
 }
 
 // Merge each bookmark field, retaining concurrent placement evidence for folders.
 export function mergeDocument(state, document) {
+  const compared = new WeakMap();
   state.resolvedConflicts = [...new Set([...(state.resolvedConflicts || []), ...(document.resolvedConflicts || [])])].sort();
   for (const conflict of document.conflicts || []) {
-    if (!state.conflicts.some(item => item.key === conflict.key)) state.conflicts.push(structuredClone(conflict));
+    const existing = state.conflicts.find(item => item.key === conflict.key);
+    if (!existing) state.conflicts.push({ ...conflict, loser: copyRegister(conflict.loser), winner: copyRegister(conflict.winner) });
+    else if (compareRegister(conflict.winner, existing.winner, compared) > 0) existing.winner = copyRegister(conflict.winner);
   }
   for (const [actor, seq] of Object.entries(document.vector)) {
-    state.vector[actor] = Math.max(state.vector[actor] || 0, seq);
+    if (!Object.hasOwn(state.vector, actor) || seq > state.vector[actor]) {
+      state.vector[actor] = seq;
+      localContexts.delete(state);
+    }
   }
   for (const [id, incoming] of Object.entries(document.records)) {
-    const current = state.records[id] ||= {};
+    if (!Object.hasOwn(state.records, id)) state.records[id] = {};
+    const current = state.records[id];
     for (const [field, candidate] of Object.entries(incoming)) {
       const previous = current[field];
       if (!previous) {
-        current[field] = structuredClone(candidate);
+        current[field] = copyRegister(candidate);
       } else if (field === 'children' && (ROOTS.includes(id) || incoming.kind?.value === 'folder')) {
-        const order = mergeFolderOrder(previous, candidate);
-        if (order !== previous) current[field] = structuredClone(order);
-      } else if (compareStamp(previous.stamp, candidate.stamp) !== 0) {
-        const winner = compareStamp(previous.stamp, candidate.stamp) > 0 ? previous : candidate;
+        const order = mergeFolderOrder(previous, candidate, compared);
+        if (order !== previous) current[field] = copyRegister(order);
+      } else {
+        const stampOrder = compareStamp(previous.stamp, candidate.stamp);
+        const winner = (stampOrder || compareRegister(previous, candidate, compared)) >= 0 ? previous : candidate;
         const loser = winner === previous ? candidate : previous;
-        if (concurrent(previous, candidate) && stableStringify(previous.value) !== stableStringify(candidate.value)
+        const collision = versionCollision(previous, candidate);
+        if ((collision || concurrent(previous, candidate)) && !sameValue(previous.value, candidate.value)
           && ['title', 'url', 'parent', 'deleted'].includes(field)) {
-          const key = `${id}:${field}:${loser.stamp.actor}:${loser.stamp.seq}`;
-          if (!state.conflicts.some(conflict => conflict.key === key)) {
-            state.conflicts.push({ key, id, field, loser: structuredClone(loser), winner: structuredClone(winner) });
-          }
+          const key = conflictPrefix(id, field, loser.stamp) + (collision ? `:collision:${valueFingerprint(loser.value)}` : '');
+          const existing = state.conflicts.find(conflict => conflict.key === key);
+          if (!existing) state.conflicts.push({ key, id, field, loser: copyRegister(loser), winner: copyRegister(winner) });
+          else if (compareRegister(winner, existing.winner, compared) > 0) existing.winner = copyRegister(winner);
         }
-        current[field] = structuredClone(winner);
+        if (winner !== previous) current[field] = copyRegister(winner);
       }
       const stamp = candidate.stamp;
       if (stamp.time > state.clock.time || (stamp.time === state.clock.time && stamp.tick > state.clock.tick)) {
@@ -152,15 +231,24 @@ export function mergeDocument(state, document) {
     .sort((a, b) => compareStamp(b.loser.stamp, a.loser.stamp) || compareText(a.key, b.key)).slice(0, 200);
 }
 
-export function makeDocument(state) {
-  return {
+export function makeDocument(state, { compact = false } = {}) {
+  const document = {
     schema: SCHEMA, workspace: state.config.workspace.id, writer: state.actor,
     label: state.config.label, vector: state.vector, records: state.records, conflicts: state.conflicts,
     resolvedConflicts: state.resolvedConflicts || [],
   };
+  return compact ? packState(document) : expandCausality(document);
 }
 
-export function validateDocument(document, workspace, nested = false) {
+export function packState(value) {
+  return packCausality(value, compareRegister);
+}
+
+export function unpackState(value) {
+  return unpackCausality(value);
+}
+
+export function validateDocument(document, workspace) {
   if (!document || document.schema !== SCHEMA || document.workspace !== workspace ||
     !validId(document.writer) || ROOTS.includes(document.writer) || typeof document.label !== 'string' || document.label.length > 80 ||
     !plainObject(document.vector) || !plainObject(document.records)) {
@@ -172,30 +260,14 @@ export function validateDocument(document, workspace, nested = false) {
       throw new Error('交换文件版本信息无效。');
     }
   }
+  if (new TextEncoder().encode(JSON.stringify(document)).byteLength > MAX_FILE_BYTES) {
+    throw new Error('合并后的交换数据超过 20 MiB，已暂停应用，请减少同步数据或导出备份后整理。');
+  }
+  const compact = Object.hasOwn(document, 'causal');
+  document = unpackCausality(document);
+  const compared = new WeakMap();
   for (const [id, record] of Object.entries(document.records)) {
-    if (!validId(id) || !plainObject(record)) throw new Error('交换文件包含无效书签。');
-    const isRoot = ROOTS.includes(id);
-    if (!isRoot && FIELDS.some(field => !Object.hasOwn(record, field))) throw new Error('交换文件书签字段不完整。');
-    for (const [field, register] of Object.entries(record)) {
-      if (!FIELDS.includes(field)) throw new Error('交换文件字段格式无效。');
-      validateVersion(register, document.vector);
-      const value = register.value;
-      if ((field === 'kind' && !['bookmark', 'folder'].includes(value)) ||
-        (field === 'title' && (typeof value !== 'string' || value.length > 100000)) ||
-        (field === 'url' && value !== null && (typeof value !== 'string' || value.length > 200000)) ||
-        (field === 'parent' && !validId(value)) || (field === 'deleted' && typeof value !== 'boolean') ||
-        (field === 'children' && !validOrder(value))) {
-        throw new Error('交换文件书签内容无效。');
-      }
-      if (register.versions !== undefined) {
-        if (field !== 'children' || (!isRoot && record.kind?.value !== 'folder')) throw new Error('只有目录可以携带排序版本。');
-        validateOrderVersions(register, document.vector);
-      }
-      if (isRoot && field !== 'children') throw new Error('不能修改浏览器特殊根文件夹。');
-    }
-    if (!isRoot && ((record.kind.value === 'folder') !== (record.url.value === null))) {
-      throw new Error('交换文件书签类型与网址不匹配。');
-    }
+    validateRecord(id, record, document.vector, compact, compared);
   }
   if (document.conflicts !== undefined) {
     if (!Array.isArray(document.conflicts) || document.conflicts.length > 200) throw new Error('恢复记录格式无效。');
@@ -204,37 +276,64 @@ export function validateDocument(document, workspace, nested = false) {
         !['title', 'url', 'parent', 'deleted'].includes(conflict.field) || !conflict.loser || !conflict.winner) {
         throw new Error('恢复记录内容无效。');
       }
-      // Reuse the same register validator at this external boundary.
-      validateDocument({ ...document, conflicts: undefined,
-        records: { 'root:other': {}, [conflict.id]: { ...document.records[conflict.id], [conflict.field]: conflict.loser } } }, workspace, true);
-      validateDocument({ ...document, conflicts: undefined,
-        records: { [conflict.id]: { ...document.records[conflict.id], [conflict.field]: conflict.winner } } }, workspace, true);
+      for (const register of [conflict.loser, conflict.winner]) {
+        validateRecord(conflict.id, { ...document.records[conflict.id], [conflict.field]: register }, document.vector, compact, compared);
+      }
     }
   }
   if (document.resolvedConflicts !== undefined && (!Array.isArray(document.resolvedConflicts) ||
     document.resolvedConflicts.length > 10000 || document.resolvedConflicts.some(key => typeof key !== 'string' || key.length > 400))) {
     throw new Error('恢复确认记录无效。');
   }
-  if (!nested && new TextEncoder().encode(JSON.stringify(document)).byteLength > MAX_FILE_BYTES) {
-    throw new Error('合并后的交换数据超过 20 MiB，已暂停应用，请减少同步数据或导出备份后整理。');
-  }
   return document;
+}
+
+function validateRecord(id, record, vector, compact, compared) {
+  if (!validId(id) || !plainObject(record)) throw new Error('交换文件包含无效书签。');
+  const isRoot = ROOTS.includes(id);
+  if (!isRoot && FIELDS.some(field => !Object.hasOwn(record, field))) throw new Error('交换文件书签字段不完整。');
+  for (const [field, register] of Object.entries(record)) {
+    if (!FIELDS.includes(field)) throw new Error('交换文件字段格式无效。');
+    validateVersion(register, vector, compact);
+    const value = register.value;
+    if ((field === 'kind' && !['bookmark', 'folder'].includes(value)) ||
+      (field === 'title' && (typeof value !== 'string' || value.length > 100000)) ||
+      (field === 'url' && value !== null && (typeof value !== 'string' || value.length > 200000)) ||
+      (field === 'parent' && !validId(value)) || (field === 'deleted' && typeof value !== 'boolean') ||
+      (field === 'children' && !validOrder(value))) {
+      throw new Error('交换文件书签内容无效。');
+    }
+    if (register.versions !== undefined) {
+      if (field !== 'children' || (!isRoot && record.kind?.value !== 'folder')) throw new Error('只有目录可以携带排序版本。');
+      validateOrderVersions(register, vector, compact, compared);
+    }
+    if (register.orderSeen !== undefined) {
+      if (field !== 'children' || (!isRoot && record.kind?.value !== 'folder')) throw new Error('只有目录可以携带排序来源。');
+      validateOrderEvidence(register);
+    }
+    if (isRoot && field !== 'children') throw new Error('不能修改浏览器特殊根文件夹。');
+  }
+  if (!isRoot && ((record.kind.value === 'folder') !== (record.url.value === null))) {
+    throw new Error('交换文件书签类型与网址不匹配。');
+  }
 }
 
 function plainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 }
 
-function validateVersion(register, vector) {
-  if (!plainObject(register) || !plainObject(register.stamp) || !plainObject(register.seen)) {
+function validateVersion(register, vector, compact) {
+  if (!plainObject(register) || !plainObject(register.stamp) || !plainObject(register.seen) ||
+    isCausalContext(register.seen) !== compact) {
     throw new Error('交换文件字段格式无效。');
   }
   const { time, tick, seq, actor } = register.stamp;
   if (!Number.isSafeInteger(time) || time < 0 || time > Date.now() + 86400000 ||
     !Number.isSafeInteger(tick) || tick < 0 || !Number.isSafeInteger(seq) || seq < 1 ||
-    !validId(actor) || !Object.hasOwn(vector, actor) || vector[actor] < seq || (register.seen[actor] || 0) >= seq) {
+    !validId(actor) || !Object.hasOwn(vector, actor) || vector[actor] < seq || (seenSequence(register.seen, actor) || 0) >= seq) {
     throw new Error('交换文件包含无效时间或版本。');
   }
+  if (compact) return; // The decoder already verified each change against the vector.
   for (const [writer, through] of Object.entries(register.seen)) {
     if (!Object.hasOwn(vector, writer) || !Number.isSafeInteger(through) || through < 0 || through > vector[writer]) {
       throw new Error('交换文件因果版本无效。');
@@ -246,24 +345,34 @@ function validOrder(ids) {
   return Array.isArray(ids) && ids.every(validId) && new Set(ids).size === ids.length;
 }
 
+function validateOrderEvidence({ orderSeen }) {
+  if (orderSeen !== undefined && (!Array.isArray(orderSeen) || orderSeen.some((key, i) =>
+    typeof key !== 'string' || !/^[a-f0-9]{1,16}$/.test(key) || (i > 0 && orderSeen[i - 1] >= key)))) {
+    throw new Error('目录排序来源无效。');
+  }
+}
+
 // Schema-1 readers consume value directly. New readers also verify that this
 // projection agrees with the original concurrent edits used for future merges.
-function validateOrderVersions(register, vector) {
+function validateOrderVersions(register, vector, compact, compared) {
   const versions = register.versions;
-  if (!Array.isArray(versions) || versions.length < 2 || versions.length > Object.keys(vector).length) {
+  if (!Array.isArray(versions) || versions.length < 2) {
     throw new Error('目录排序版本数量无效。');
   }
   for (const version of versions) {
-    validateVersion(version, vector);
+    validateVersion(version, vector, compact);
     if (version.versions !== undefined || !validOrder(version.value)) throw new Error('目录排序版本内容无效。');
+    validateOrderEvidence(version);
   }
-  const active = activeOrderVersions(versions);
+  const active = activeOrderVersions(versions, compared);
   if (active.length !== versions.length || !active.every((version, i) => version === versions[i])) {
     throw new Error('目录排序版本重复、已过期或次序无效。');
   }
-  const result = combinedOrder(active);
-  if (compareStamp(result.stamp, register.stamp) !== 0 || stableStringify(result.seen) !== stableStringify(register.seen) ||
-    !sameOrder(result.value, register.value)) throw new Error('目录排序结果与记录的版本不符。');
+  const result = combinedOrder(active, compared);
+  if (compareStamp(result.stamp, register.stamp) !== 0 || !equalContexts(result.seen, register.seen, compared) ||
+    !sameValue(result.orderSeen, register.orderSeen) || !sameOrder(result.value, register.value)) {
+    throw new Error('目录排序结果与记录的版本不符。');
+  }
 }
 
 export function materialize(state) {
@@ -275,7 +384,7 @@ export function materialize(state) {
   }
   const repairs = [];
   for (const node of Object.values(nodes)) {
-    if (!ROOTS.includes(node.parent) && nodes[node.parent]?.kind !== 'folder') {
+    if (!ROOTS.includes(node.parent) && (!Object.hasOwn(nodes, node.parent) || nodes[node.parent].kind !== 'folder')) {
       repairs.push({ id: node.id, reason: '原文件夹已删除或不可用，已放入其他收藏夹。' });
       node.parent = 'root:other';
     }
@@ -286,7 +395,7 @@ export function materialize(state) {
     const path = [];
     const positions = new Map();
     let id = start;
-    while (nodes[id] && !done.has(id)) {
+    while (Object.hasOwn(nodes, id) && !done.has(id)) {
       if (positions.has(id)) {
         const broken = path.slice(positions.get(id)).sort().at(-1);
         nodes[broken].parent = 'root:other';
@@ -340,4 +449,74 @@ export function restoreRecord(state, id, conflictKey) {
     if (child.deleted.value && child.deleted.stamp.actor === deletion.stamp.actor &&
       child.deleted.stamp.time === deletion.stamp.time) changeFields(state, childId, { deleted: false });
   }
+}
+
+// Re-assign unpublished local edits to a fresh actor when a cloned browser
+// profile is detected writing under the same replica identity.
+export function forkActor(state, newActor = crypto.randomUUID(), publishedSeq = state.publishedSeq || 0) {
+  const oldActor = state.actor;
+  const registers = new Set();
+  const projections = [];
+  // Include the replay checkpoint and recovery records in the same remapping.
+  // Their causal views must remain valid after the old vector entry shrinks.
+  for (const records of [state.records, state.pendingApply?.records || {}]) {
+    for (const record of Object.values(records)) {
+      for (const [field, register] of Object.entries(record)) {
+        if (register.versions) {
+          projections.push({ record, field, versions: register.versions });
+          register.versions.forEach(version => registers.add(version));
+        } else registers.add(register);
+      }
+    }
+  }
+  const conflicts = (state.conflicts || []).map(conflict => ({ conflict,
+    prefix: conflictPrefix(conflict.id, conflict.field, conflict.loser.stamp),
+  }));
+  for (const { conflict } of conflicts) {
+    registers.add(conflict.loser);
+    registers.add(conflict.winner);
+  }
+  const oldSequences = [...new Set([...registers]
+    .filter(({ stamp }) => stamp.actor === oldActor && stamp.seq > publishedSeq)
+    .map(({ stamp }) => stamp.seq))].sort((a, b) => a - b);
+  const mapped = new Map(oldSequences.map((seq, index) => [seq, index + 1]));
+  const remapped = new WeakMap();
+  for (const register of registers) {
+    const { stamp, seen } = register;
+    if (stamp.actor === oldActor && mapped.has(stamp.seq)) {
+      register.stamp = { ...stamp, actor: newActor, seq: mapped.get(stamp.seq) };
+    }
+    const seenOld = seenSequence(seen, oldActor) || 0;
+    if (seenOld <= publishedSeq) continue;
+    if (!remapped.has(seen)) {
+      let low = 0, high = oldSequences.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (oldSequences[mid] <= seenOld) low = mid + 1;
+        else high = mid;
+      }
+      let context = isCausalContext(seen) ? seen : causalContext(seen);
+      context = changeContext(context, oldActor, publishedSeq || undefined);
+      if (low) context = changeContext(context, newActor, low);
+      remapped.set(seen, context);
+    }
+    register.seen = remapped.get(seen);
+  }
+  for (const { record, field, versions } of projections) {
+    const active = activeOrderVersions(versions);
+    if (!active.length) throw new Error('目录排序的因果版本互相矛盾。');
+    record[field] = active.length === 1 ? active[0] : combinedOrder(active);
+  }
+  for (const { conflict, prefix } of conflicts) {
+    if (conflict.key.startsWith(prefix)) {
+      conflict.key = conflictPrefix(conflict.id, conflict.field, conflict.loser.stamp) + conflict.key.slice(prefix.length);
+    }
+  }
+  if (Object.hasOwn(state.vector, oldActor)) state.vector[oldActor] = publishedSeq;
+  if (oldSequences.length) state.vector[newActor] = oldSequences.length;
+  localContexts.delete(state);
+  state.actor = newActor;
+  state.publishedHash = '';
+  state.publishedSeq = 0;
+  return { from: oldActor, to: newActor };
 }

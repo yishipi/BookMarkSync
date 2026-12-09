@@ -1,10 +1,10 @@
 import { BrowserBookmarks } from './lib/bookmarks.js';
-import { SyncEngine } from './lib/engine.js';
+import { SyncEngine, browserLabel } from './lib/engine.js';
 import { database, DirectoryExchange } from './lib/storage.js';
 
-const label = navigator.userAgent.includes('Edg/') ? 'Edge' : 'Chrome';
+const label = browserLabel(navigator);
 const engine = new SyncEngine({ store: database, bookmarks: new BrowserBookmarks(chrome.bookmarks),
-  exchange: handle => new DirectoryExchange(handle), label });
+  exchange: (handle, workspaceSlug) => new DirectoryExchange(handle, workspaceSlug), label });
 let queue = Promise.resolve();
 let debounce;
 let importing = false;
@@ -87,7 +87,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) return false;
   const commands = {
     status: () => engine.summary(message.deletedPage),
+    inspectDirectory: () => engine.inspectDirectory(message.settings || {}),
     configure: () => engine.configure(message.settings || {}),
+    archivePeer: () => engine.archivePeer(message.actor, message.versions, message.deletedPage),
     permissionRestored: () => engine.permissionRestored(),
     enable: () => engine.setEnabled(true),
     pause: () => engine.setEnabled(false),
@@ -99,7 +101,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   // Status reads committed local state and must stay available during directory I/O.
   const response = message.type === 'status' ? commands.status() : enqueue(async () => {
     const result = await commands[message.type]();
-    if (message.type !== 'export') { await ensureAlarm(); await showStatus(result); }
+    if (!['export', 'inspectDirectory'].includes(message.type)) { await ensureAlarm(); await showStatus(result); }
     return result;
   });
   void response.then(result => respond({ ok: true, result }), error => respond({ ok: false, error: error.message }));

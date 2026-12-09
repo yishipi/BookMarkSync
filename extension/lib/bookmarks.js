@@ -47,16 +47,16 @@ export class BrowserBookmarks {
     let creates = 0, updates = 0, moves = 0, removes = 0, reorders = 0;
     for (const [id, node] of Object.entries(target.nodes)) {
       if (unavailable.has(id)) continue;
-      const actual = current[id];
+      const actual = Object.hasOwn(current, id) ? current[id] : undefined;
       if (!actual) { creates++; continue; }
       if (actual.title !== node.title || actual.url !== node.url) updates++;
       if (actual.parent !== node.parent) moves++;
     }
     for (const id of Object.keys(current)) {
-      if (!ROOTS.includes(id) && !unavailable.has(id) && !target.nodes[id]) removes++;
+      if (!ROOTS.includes(id) && !unavailable.has(id) && !Object.hasOwn(target.nodes, id)) removes++;
     }
     for (const [id, ids] of Object.entries(target.children)) {
-      const folder = current[id];
+      const folder = Object.hasOwn(current, id) ? current[id] : undefined;
       if (folder?.kind !== 'folder' || unavailable.has(id)) continue;
       for (const nativeId of folder.nativeIds || [folder.nativeId]) {
         if (!sameRelativeOrder(childrenInFolder(current, id, nativeId), ids)) reorders++;
@@ -65,8 +65,49 @@ export class BrowserBookmarks {
     return { creates, updates, moves, removes, reorders, total: creates + updates + moves + removes + reorders };
   }
 
+  // Produce a bounded, human-readable list of planned changes for preview UI.
+  async describePlan(state, target, limit = 60) {
+    const current = state.observed || {};
+    const availableRoots = new Set(ROOTS.flatMap(role => current[role]?.nativeIds || []));
+    const unavailable = unavailableNodes(state, target, availableRoots);
+    const parentTitle = parent => Object.hasOwn(ROOT_NAMES, parent) ? ROOT_NAMES[parent]
+      : (Object.hasOwn(target.nodes, parent) && target.nodes[parent].title) ||
+        (Object.hasOwn(current, parent) && current[parent].title) || '其他收藏夹';
+    const items = [];
+    const push = entry => { if (items.length < limit) items.push(entry); };
+    for (const [id, node] of Object.entries(target.nodes)) {
+      if (unavailable.has(id)) continue;
+      const actual = Object.hasOwn(current, id) ? current[id] : undefined;
+      if (!actual) {
+        push({ op: 'create', kind: node.kind, title: node.title || '未命名', parentTitle: parentTitle(node.parent) });
+        continue;
+      }
+      if (actual.title !== node.title || actual.url !== node.url) {
+        push({ op: 'update', kind: node.kind, title: node.title || '未命名', parentTitle: parentTitle(node.parent) });
+      }
+      if (actual.parent !== node.parent) {
+        push({ op: 'move', kind: node.kind, title: node.title || '未命名', parentTitle: parentTitle(node.parent) });
+      }
+    }
+    for (const [id, actual] of Object.entries(current)) {
+      if (!ROOTS.includes(id) && !unavailable.has(id) && !Object.hasOwn(target.nodes, id)) {
+        push({ op: 'remove', kind: actual.kind, title: actual.title || '未命名', parentTitle: parentTitle(actual.parent) });
+      }
+    }
+    for (const [id, ids] of Object.entries(target.children)) {
+      const folder = Object.hasOwn(current, id) ? current[id] : undefined;
+      if (folder?.kind !== 'folder' || unavailable.has(id)) continue;
+      for (const nativeId of folder.nativeIds || [folder.nativeId]) {
+        if (!sameRelativeOrder(childrenInFolder(current, id, nativeId), ids)) {
+          push({ op: 'reorder', kind: 'folder', title: parentTitle(id), parentTitle: '' });
+        }
+      }
+    }
+    return items;
+  }
+
   // Apply merged changes and checkpoint browser operations needed for recovery.
-  async apply(state, target, { saveState, saveReorders }) {
+  async apply(state, target, { saveProgress, saveLateEdits, saveReorders }) {
     const snapshot = await this.read(state.bindings);
     const rootMap = new Map();
     for (const root of snapshot.roots) {
@@ -94,7 +135,7 @@ export class BrowserBookmarks {
       const folder = await this.api.create({ parentId: fallback.id, title: ROOT_NAMES[role] });
       state.bindings[folder.id] = role;
       rootMap.set(role, [{ ...folder, root: role, children: [], syncing: fallback.syncing }]);
-      await saveState();
+      await saveProgress({ type: 'bind', id: role, nativeId: folder.id });
     }
     function parentNative(parent, existing) {
       if (!ROOTS.includes(parent)) return native.get(parent);
@@ -106,8 +147,8 @@ export class BrowserBookmarks {
     const api = this.api;
     const ensured = new Set();
     async function ensureNode(id) {
+      if (!Object.hasOwn(target.nodes, id) || unavailable.has(id) || ensured.has(id)) return;
       const node = target.nodes[id];
-      if (!node || unavailable.has(id) || ensured.has(id)) return;
       // Final parents are positioned first, even when they already exist. This
       // permits ancestor swaps without intermediate moves that a crash could
       // mistake for a local edit.
@@ -125,15 +166,16 @@ export class BrowserBookmarks {
         while (nativeParents.has(rootNativeId)) rootNativeId = nativeParents.get(rootNativeId);
         // A durable acknowledgement lets the next capture distinguish edits
         // or deletion of a newly created item from an unfinished replay.
-        state.observed[id] = { nativeId, rootNativeId, dateAdded: created.dateAdded || 0,
+        const observed = { nativeId, rootNativeId, dateAdded: created.dateAdded || 0,
           kind: node.kind, title: node.title, url: node.url, parent: node.parent, children: [] };
+        state.observed[id] = observed;
         // Keep sibling creation order so recovery can detect a later user sort.
         const arrivals = state.pendingApply.createdChildren ||= {};
         (arrivals[parentId] ||= []).push(id);
-        await saveState();
+        await saveProgress({ type: 'create', id, nativeId, parentId, observed });
       }
       const [actual] = await api.get(nativeId);
-      const old = state.observed[id];
+      const old = Object.hasOwn(state.observed, id) ? state.observed[id] : undefined;
       const update = {};
       // If the browser/cloud changed a field since capture, leave it for the
       // next capture instead of overwriting it with a stale incoming value.
@@ -151,9 +193,9 @@ export class BrowserBookmarks {
     for (const id of Object.keys(target.nodes)) await ensureNode(id);
     // Move surviving children out before deleting a parent. Never removeTree:
     // a cloud/user insertion during this pass must not be deleted as collateral.
-    const stale = [...native.keys()].filter(id => !target.nodes[id]);
+    const stale = [...native.keys()].filter(id => !Object.hasOwn(target.nodes, id));
     async function preserveLateEdits(id, actual) {
-      const old = state.observed[id];
+      const old = Object.hasOwn(state.observed, id) ? state.observed[id] : undefined;
       if (!old) return;
       const updates = {};
       if (actual.title !== old.title) updates.title = actual.title;
@@ -162,15 +204,16 @@ export class BrowserBookmarks {
       if (parent && parent !== old.parent) updates.parent = parent;
       if (!Object.keys(updates).length) return;
       changeFields(state, id, updates);
-      await saveState();
+      await saveLateEdits();
     }
     for (const id of stale.filter(id => state.records[id]?.kind?.value === 'bookmark')) {
       const [actual] = await this.api.get(native.get(id));
       await preserveLateEdits(id, actual);
-      await this.api.remove(native.get(id));
-      delete state.bindings[native.get(id)];
+      const nativeId = native.get(id);
+      await this.api.remove(nativeId);
+      delete state.bindings[nativeId];
       native.delete(id);
-      await saveState();
+      await saveProgress({ type: 'remove', nativeId });
     }
     let remaining = stale.filter(id => native.has(id));
     while (remaining.length) {
@@ -180,11 +223,12 @@ export class BrowserBookmarks {
         if (children.length) continue;
         const [actual] = await this.api.get(native.get(id));
         await preserveLateEdits(id, actual);
-        await this.api.remove(native.get(id));
-        delete state.bindings[native.get(id)];
+        const nativeId = native.get(id);
+        await this.api.remove(nativeId);
+        delete state.bindings[nativeId];
         native.delete(id);
         removed = true;
-        await saveState();
+        await saveProgress({ type: 'remove', nativeId });
       }
       remaining = remaining.filter(id => native.has(id));
       if (!removed) break;

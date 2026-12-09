@@ -1,8 +1,118 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MemoryExchange, participant, settle, start, treeContents } from './helpers.js';
+import { SyncEngine } from '../extension/lib/engine.js';
 import { DirectoryExchange } from '../extension/lib/storage.js';
-import { MAX_FILE_BYTES, makeDocument, validateDocument } from '../extension/lib/model.js';
+import { changeFields, freshState, MAX_FILE_BYTES, makeDocument, validateDocument } from '../extension/lib/model.js';
+
+test('应用后本地新增使发布超过上限，仍保留编辑并结束回放检查点', async () => {
+  const shared = new MemoryExchange(), a = participant(shared), b = participant(shared);
+  await start(a); await start(b);
+  await b.api.create({ parentId: '1', title: '对端新增', url: 'https://post-apply.example/remote' });
+  await b.engine.run();
+  const reader = a.engine.bookmarks;
+  const apply = reader.apply.bind(reader);
+  const additions = [];
+  reader.apply = async (state, target, hooks) => {
+    await apply(state, target, hooks);
+    const largePart = 'x'.repeat(199000);
+    for (let i = 0; i < 106; i++) {
+      const item = await a.api.create({ parentId: '1', title: `本地新增 ${i}`, url: `https://post-apply.example/${i}/${largePart}` });
+      additions.push(item.id);
+    }
+    return reader.read(state.bindings);
+  };
+  const failed = await a.engine.run();
+  const saved = await a.engine.load();
+  assert.equal(failed.status.phase, 'error');
+  assert.match(failed.status.message, /20 MiB/);
+  assert.equal(saved.pendingApply, null);
+  assert.ok(additions.every(id => saved.observed[saved.bindings[id]].nativeId === id));
+  reader.apply = apply;
+  for (const [i, id] of additions.entries()) await a.api.update(id, { url: `https://post-apply.example/${i}` });
+  assert.equal((await a.engine.run()).status.phase, 'ready');
+  assert.equal(a.api.find('1').children.length, 107);
+});
+
+for (const point of ['操作前', '操作后日志前', '日志后']) test(`回放在${point}中断，重启后继续且保留本地编辑`, async () => {
+  const shared = new MemoryExchange(), source = participant(shared), target = participant(shared);
+  for (let i = 1; i <= 4; i++) {
+    await source.api.create({ parentId: '1', title: `书签 ${i}`, url: `https://progress.example/${i}` });
+  }
+  await start(source);
+  await target.engine.configure();
+  const create = target.api.create.bind(target.api);
+  const store = target.store;
+  const set = store.set.bind(store);
+  let durable, writes = 0;
+  function interrupt() {
+    durable = new Map(store.data);
+    throw new Error('模拟后台中断');
+  }
+  if (point === '日志后') {
+    store.set = async (key, value) => {
+      await set(key, value);
+      if (key.startsWith('applyProgress:') && ++writes === 3) interrupt();
+    };
+  } else {
+    target.api.create = async options => {
+      if (point === '操作前') interrupt();
+      await create(options);
+      interrupt();
+    };
+  }
+  assert.equal((await target.engine.setEnabled(true)).status.phase, 'error');
+  assert.ok(durable);
+  store.data = durable; // Use only data that was durable before the error handler.
+  store.set = set;
+  target.api.create = create;
+  if (point === '日志后') {
+    const [renamed, moved, deleted] = target.api.find('1').children;
+    await target.api.update(renamed.id, { title: '用户改名' });
+    await target.api.move(moved.id, { parentId: '2' });
+    await target.api.remove(deleted.id);
+  }
+  target.engine = new SyncEngine({ store, bookmarks: target.engine.bookmarks, exchange: () => shared, label: 'Edge' });
+  await settle(target, source);
+  const toolbar = target.api.find('1').children, other = target.api.find('2').children;
+  assert.equal(toolbar.length + other.length, point === '日志后' ? 3 : 4);
+  if (point === '日志后') {
+    assert.ok(toolbar.some(node => node.title === '用户改名'));
+    assert.equal(other.length, 1);
+    assert.ok(!toolbar.some(node => node.url === 'https://progress.example/3'));
+  }
+  assert.deepEqual(treeContents(target.api), treeContents(source.api));
+  assert.deepEqual(await store.getPrefix('applyProgress:'), []);
+});
+
+test('空书签库接收 250 和 2,000 项时，完整状态的写入次数相同', async () => {
+  const fullWrites = [];
+  for (const count of [250, 2000]) {
+    const shared = new MemoryExchange(), source = freshState(), target = participant(shared);
+    source.config.workspace = shared.workspaceValue;
+    for (let i = 0; i < count; i++) {
+      source.editActor = `${source.actor}-${crypto.randomUUID()}`;
+      changeFields(source, `bookmark-${i}`, { kind: 'bookmark', title: `书签 ${i}`, url: `https://bulk-replay.example/${i}`,
+        parent: 'root:toolbar', children: [], deleted: false }, 1000 + i);
+    }
+    await shared.write(`replica-${source.actor}.json`, makeDocument(source, { compact: true }));
+    const preview = await target.engine.configure();
+    assert.equal(preview.status.plan.creates, count);
+    const store = target.store, set = store.set.bind(store);
+    let writes = 0, progress = 0;
+    store.set = async (key, value) => {
+      if (key === 'state') writes++;
+      if (key.startsWith('applyProgress:')) progress++;
+      await set(key, value);
+    };
+    const after = await target.engine.setEnabled(true);
+    assert.equal(after.status.phase, 'ready', after.status.message);
+    assert.equal(target.api.find('1').children.length, count);
+    assert.equal(progress, count);
+    fullWrites.push(writes);
+  }
+  assert.equal(fullWrites[0], fullWrites[1]);
+});
 
 test('三个参与者双向编辑、离线恢复后收敛，旧副本不会复活删除项', async () => {
   const shared = new MemoryExchange();
@@ -142,7 +252,10 @@ test('切换工作区采用新参与者身份，并停在预览', async () => {
   const key = `selection:${crypto.randomUUID()}`;
   await a.store.set(key, { name: 'next' });
   a.engine.exchangeFactory = () => next;
-  const view = await a.engine.configure({ directoryKey: key });
+  const request = await a.engine.configure({ directoryKey: key });
+  assert.equal((await a.engine.load()).actor, actor);
+  assert.equal((await a.store.get('directory')).name, 'shared');
+  const view = await a.engine.configure({ directoryKey: key, switchConsent: request.switchPreview.key });
   assert.notEqual(view.actor, actor, '不能重置同一 actor 的因果序号');
   assert.equal(view.status.phase, 'preview');
   assert.equal(view.config.enabled, false);
@@ -295,9 +408,13 @@ test('同步时工作区标识丢失，不会自动写入一个新工作区', as
 });
 
 test('目录已有副本但标识丢失，连接时拒绝重建标识', async () => {
-  const exchange = new DirectoryExchange({});
-  exchange.read = async () => null;
-  exchange.documents = async () => [{ name: 'replica-existing.json' }];
+  const exchange = new DirectoryExchange({
+    async getFileHandle(_name, options) {
+      assert.ok(!options?.create);
+      throw new DOMException('Missing', 'NotFoundError');
+    },
+    async *entries() { yield ['replica-existing.json', { kind: 'file' }]; },
+  });
   await assert.rejects(exchange.workspace({ create: true }), /先恢复/);
 });
 

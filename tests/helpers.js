@@ -4,8 +4,14 @@ import { BrowserBookmarks } from '../extension/lib/bookmarks.js';
 export class MemoryStore {
   constructor() { this.data = new Map([['directory', { name: 'shared' }]]); }
   async get(key) { return structuredClone(this.data.get(key)); }
+  async getPrefix(prefix) {
+    return [...this.data.keys()].filter(key => key.startsWith(prefix)).sort().map(key => structuredClone(this.data.get(key)));
+  }
   async set(key, value) { this.data.set(key, structuredClone(value)); }
-  async setMany(entries) { for (const [key, value] of entries) await this.set(key, value); }
+  async setMany(entries, { clearPrefix } = {}) {
+    if (clearPrefix) for (const key of this.data.keys()) if (key.startsWith(clearPrefix)) this.data.delete(key);
+    for (const [key, value] of entries) await this.set(key, value);
+  }
 }
 
 export class MemoryExchange {
@@ -19,6 +25,7 @@ export class MemoryExchange {
   async workspace() { return this.workspaceValue; }
   async documents() { return [...this.files].map(([name, document]) => ({ name, document: structuredClone(document), modified: Date.now() })); }
   async write(name, value) { this.files.set(name, structuredClone(value)); this.writes++; }
+  async removePublication(name) { this.files.delete(name); }
   async backup(actor, tree) { this.backups.push({ actor, tree: structuredClone(tree) }); }
 }
 

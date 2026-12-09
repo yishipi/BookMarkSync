@@ -17,6 +17,10 @@ The extension currently has a Simplified Chinese interface. The button names bel
 
 If you install from source, load the repository's `extension` folder.
 
+You can create separate workspaces under one shared folder. Each browser profile syncs its entire bookmark collection into the workspace it joins. Use separate profiles to keep personal and work bookmarks apart. The workspace switch preview shows what each side would receive.
+
+When upgrading from 1.0.x, update every participant in the workspace to 1.1.0 and keep the existing shared folder. The new version can read the old replica files and uses separate publication files to preserve concurrent edits. Version 1.0.x cannot receive changes published in the new format.
+
 ## Everyday use
 
 - You can close the settings page. Bookmark changes trigger a sync, and the extension checks the other browser every 30 seconds by default. Browser scheduling or sleep can delay checks.

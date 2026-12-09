@@ -4,3 +4,10 @@
 @media(max-width:620px){main{margin:24px auto;padding:0 14px}.card{padding:20px 18px}header{gap:14px}.logo{width:58px;height:58px;font-size:34px;border-radius:16px}h1{font-size:22px}.eyebrow{font-size:9px;letter-spacing:1px}.metrics{gap:12px}.metrics strong{font-size:22px}.metrics div:last-child strong{font-size:15px}.settings{flex-wrap:wrap}.settings label{min-width:135px}.section-heading{flex-wrap:wrap}.directory{flex-wrap:wrap}.directory button{margin-left:auto}.row{align-items:flex-start!important}}
 #deleted-pages{align-items:center}
 .page-number{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.directory-actions{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+.picker{margin-top:16px;padding:16px;border:1px solid var(--border);border-radius:12px;background:var(--bg)}
+.picker-create{margin-top:14px}
+.sub-details{margin-top:12px;border-top:1px solid var(--border);padding-top:12px}
+.sub-details summary{font-size:13px;color:var(--primary)}
+.warn-note{color:var(--warning)}
+@media(max-width:620px){.directory-actions{width:100%;justify-content:flex-end}}
