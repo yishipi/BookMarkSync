@@ -151,6 +151,57 @@ test('账号根目录暂时消失不能改写收藏栏的顺序版本', async ()
   assert.deepEqual((await a.engine.load()).records['root:toolbar'].children, before);
 });
 
+for (const unpublished of [false, true]) test(`账号根缺席保留${unpublished ? '未发布新增' : '已共享书签'}的本地排序，仍同步可见排序`, async () => {
+  const shared = new MemoryExchange(), a = participant(shared), b = participant(shared, 'Edge');
+  const account = { id: '7', parentId: '0', title: '账号收藏栏', folderType: 'bookmarks-bar', syncing: true, children: [] };
+  a.api.tree[0].children.push(account);
+  for (const title of ['A', 'B']) {
+    await a.api.create({ parentId: '1', title, url: `https://fixture.example/visible-order/${title}` });
+  }
+  const addAccountItems = async () => {
+    for (const title of ['X', 'Y']) {
+      await a.api.create({ parentId: account.id, title, url: `https://fixture.example/account-order/${title}` });
+    }
+  };
+  if (!unpublished) await addAccountItems();
+  await start(a); await start(b); await settle(a, b);
+  if (unpublished) await addAccountItems();
+
+  await a.api.move(a.api.find(account.id).children[1].id, { parentId: account.id, index: 0 });
+  await a.engine.exportBackup();
+  a.api.tree[0].children = a.api.tree[0].children.filter(root => root.id !== account.id);
+  await a.api.move(a.api.find('1').children[1].id, { parentId: '1', index: 0 });
+  await settle(a, b);
+  const titles = () => b.api.find('1').children.map(node => node.title);
+  assert.deepEqual(titles(), unpublished ? ['B', 'A'] : ['B', 'A', 'X', 'Y']);
+  const writes = shared.writes;
+  await settle(a, b);
+  assert.equal(shared.writes, writes);
+
+  const { bookmarks, label } = a.engine;
+  a.engine = new SyncEngine({ store: a.store, bookmarks, exchange: () => shared, label });
+  a.api.tree[0].children.push(account);
+  await settle(a, b);
+  assert.deepEqual(titles(), ['B', 'A', 'Y', 'X']);
+});
+
+test('账号根重新出现时，旧的浏览器顺序不会覆盖缺席期间的远端排序', async () => {
+  const shared = new MemoryExchange(), a = participant(shared), b = participant(shared, 'Edge');
+  const account = { id: '7', parentId: '0', title: '账号收藏栏', folderType: 'bookmarks-bar', syncing: true, children: [] };
+  a.api.tree[0].children.push(account);
+  for (const title of ['X', 'Y']) {
+    await a.api.create({ parentId: account.id, title, url: `https://fixture.example/remote-order/${title}` });
+  }
+  await start(a); await start(b); await settle(a, b);
+  a.api.tree[0].children = a.api.tree[0].children.filter(root => root.id !== account.id);
+  await b.api.move(b.api.find('1').children[1].id, { parentId: '1', index: 0 });
+  await settle(b, a);
+  a.api.tree[0].children.push(account);
+  await settle(a, b);
+  assert.deepEqual(a.api.find(account.id).children.map(node => node.title), ['Y', 'X']);
+  assert.deepEqual(b.api.find('1').children.map(node => node.title), ['Y', 'X']);
+});
+
 test('多份本地和账号根目录无法交错排列时，静止状态不反复应用和备份', async () => {
   const shared = new MemoryExchange();
   const a = participant(shared), b = participant(shared, 'Edge');

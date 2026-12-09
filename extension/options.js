@@ -10,6 +10,9 @@ let busy = false;
 let initialized = false;
 let pendingPicker = null;
 let pendingBackup = null;
+let pendingOverwrite = null;
+let localFoldersCache = null;
+let scopeFolderRequest;
 let workspaceNameBaseline = '';
 let safeguardBaseline = 0.5;
 let searchDebounce;
@@ -99,27 +102,104 @@ async function closePicker() {
   element('workspace-picker').hidden = true;
   element('picker-list').replaceChildren();
   element('new-workspace-name').value = '';
+  element('new-workspace-scope').value = 'full';
+  element('picker-scope-row').hidden = true;
 }
 
-function openPicker(info, directoryKey) {
+function populateScopeSelect(select, folders, { includeCreate = false, selectedId = null } = {}) {
+  select.replaceChildren();
+  if (includeCreate) {
+    const auto = document.createElement('option');
+    auto.value = '__create__';
+    auto.textContent = t('scopeFolderAutoCreate', '自动在收藏栏新建共享文件夹');
+    select.append(auto);
+  }
+  for (const folder of folders) {
+    const option = document.createElement('option');
+    option.value = folder.id;
+    option.textContent = folder.path;
+    select.append(option);
+  }
+  if (selectedId && [...select.options].some(opt => opt.value === selectedId)) {
+    select.value = selectedId;
+  }
+}
+
+async function loadLocalFolders() {
+  localFoldersCache = await command('listLocalFolders');
+  return localFoldersCache;
+}
+
+// Bind directory labels and pending actions to the active connection.
+function resetConnectionControls() {
+  pendingOverwrite = null;
+  element('overwrite-preview').hidden = true;
+  element('excluded-folders-list').replaceChildren();
+  element('save-excluded-folders').hidden = true;
+  element('scope-folder-select').replaceChildren();
+  element('apply-scope-folder').hidden = true;
+  scopeFolderRequest = undefined;
+  localFoldersCache = null;
+}
+
+function renderScopeFolder(id) {
+  const current = element('scope-folder-current');
+  if (!id) {
+    current.textContent = t('scopeFolderUnbound');
+    return;
+  }
+  if (localFoldersCache) {
+    const bound = localFoldersCache.find(folder => folder.id === id);
+    current.textContent = bound ? messageText('scopeFolderCurrent', bound.path) : t('scopeFolderPathUnavailable');
+    return;
+  }
+  current.textContent = t('loadingStatus');
+  if (scopeFolderRequest) return;
+  const request = command('listLocalFolders');
+  scopeFolderRequest = request;
+  void request.then(folders => {
+    if (scopeFolderRequest !== request || localFoldersCache) return;
+    localFoldersCache = folders;
+    renderScopeFolder(id);
+  }, () => {
+    if (scopeFolderRequest !== request || localFoldersCache) return;
+    localFoldersCache = [];
+    renderScopeFolder(id);
+  });
+}
+
+function pickerScopeOptions() {
+  const value = element('picker-scope-folder').value;
+  return !value || value === '__create__' ? { createScopeFolder: true } : { scopeFolderId: value };
+}
+
+async function openPicker(info, directoryKey) {
   pendingPicker = { info, directoryKey };
   element('workspace-picker').hidden = false;
   element('picker-title').textContent = messageText('pickerFolder', info.directoryName);
   element('picker-hint').textContent = t(info.mode === 'empty' ? 'pickerEmpty' : 'pickerExisting');
   element('connect-single').hidden = info.mode !== 'empty';
+  element('new-workspace-scope').value = 'full';
+  const hasScopedWorkspace = (info.workspaces || []).some(item => item.workspace.scope === 'folder') || info.workspace?.scope === 'folder';
+  const folders = await loadLocalFolders();
+  populateScopeSelect(element('picker-scope-folder'), folders, { includeCreate: true, selectedId: view?.config?.scopeFolderId || null });
+  element('picker-scope-row').hidden = !hasScopedWorkspace;
   element('picker-list').replaceChildren();
   for (const issue of info.directoryIssues || []) {
     element('picker-list').append(row(messageText('pickerUnavailable', issue.file), issue.message));
   }
   for (const item of info.workspaces || []) {
     const isCurrent = item.workspace.id === view?.config?.workspace?.id && item.slug === view?.config?.workspaceSlug;
+    const scoped = item.workspace.scope === 'folder';
     const peerText = item.peers?.length
       ? messageText('pickerDevices', item.peers.map(p => `${p.label || t('untitled')} (#${p.actor.slice(0, 6)})`).join(', '))
       : t('pickerNoDevices');
+    const detail = scoped ? `${t('scopeFolderTag', '仅同步指定文件夹')} · ${peerText}` : peerText;
     const name = `${item.workspace.name || item.slug} · ${item.workspace.id.slice(0, 8)}`;
     const title = isCurrent ? messageText('pickerCurrent', name) : name;
-    element('picker-list').append(row(title, peerText, async () => {
-      await connectWorkspace({ workspaceSlug: item.slug, expectedWorkspaceId: item.workspace.id, connection: 'join' }, item.peers);
+    element('picker-list').append(row(title, detail, async () => {
+      const scopeChoice = scoped ? pickerScopeOptions() : {};
+      await connectWorkspace({ workspaceSlug: item.slug, expectedWorkspaceId: item.workspace.id, connection: 'join', ...scopeChoice }, item.peers);
     }, t(isCurrent ? 'pickerReconnect' : 'pickerJoin')));
   }
   for (const item of info.unavailableWorkspaces || []) {
@@ -129,8 +209,11 @@ function openPicker(info, directoryKey) {
     element('picker-list').append(row(t('pickerNoWorkspaces'), t('pickerFirstWorkspace')));
   }
   if (info.workspace) {
-    element('picker-list').append(row(info.workspace.name || t('pickerRoot'), t('singleWorkspace'), async () => {
-      await connectWorkspace({ workspaceSlug: null, expectedWorkspaceId: info.workspace.id, connection: 'join' }, info.peers);
+    const scoped = info.workspace.scope === 'folder';
+    const desc = scoped ? `${t('scopeFolderTag', '仅同步指定文件夹')} · ${t('singleWorkspace')}` : t('singleWorkspace');
+    element('picker-list').append(row(info.workspace.name || t('pickerRoot'), desc, async () => {
+      const scopeChoice = scoped ? pickerScopeOptions() : {};
+      await connectWorkspace({ workspaceSlug: null, expectedWorkspaceId: info.workspace.id, connection: 'join', ...scopeChoice }, info.peers);
     }, t('pickerConnectRoot')));
   }
 }
@@ -174,6 +257,10 @@ async function connectWorkspace(selection, peers = []) {
 // Refresh the settings and the current page of recovery records.
 function render(next, { resetWorkspaceName = false, resetSafeguard = false } = {}) {
   const previouslyViewedWorkspace = view?.config.workspace?.id;
+  if (view && (view.config.connectionRevision !== next.config.connectionRevision ||
+    previouslyViewedWorkspace !== next.config.workspace?.id || view.config.scopeFolderId !== next.config.scopeFolderId)) {
+    resetConnectionControls();
+  }
   view = next;
   const phase = view.status.phase;
   const labels = {
@@ -199,10 +286,17 @@ function render(next, { resetWorkspaceName = false, resetSafeguard = false } = {
   if (ws) {
     const wsTitle = messageText('workspaceDisplay', ws.name || ws.id.slice(0, 8));
     const modeHint = view.config.workspaceSlug ? messageText('hubWorkspace', view.config.workspaceSlug) : t('singleWorkspace');
-    element('workspace-name').textContent = `${wsTitle} · ${ws.id.slice(0, 8)} · ${modeHint}`;
+    const scopeHint = ws.scope === 'folder' ? t('scopeFolderTag', '仅同步指定文件夹') : t('scopeFull', '全部书签（默认）');
+    element('workspace-name').textContent = `${wsTitle} · ${ws.id.slice(0, 8)} · ${modeHint} · ${scopeHint}`;
   } else {
     element('workspace-name').textContent = t('directoryPreview');
   }
+  const isFolderScope = ws?.scope === 'folder';
+  element('scope-details').hidden = !ws;
+  element('scope-folder-panel').hidden = !ws || !isFolderScope;
+  element('exclude-folders-panel').hidden = !ws || isFolderScope;
+  if (isFolderScope) renderScopeFolder(view.config.scopeFolderId);
+  element('advanced-overwrite').hidden = !ws || phase === 'permission';
   if (!initialized) {
     element('label').value = view.config.label || defaultLabel;
     element('interval').value = String(view.config.intervalSeconds);
@@ -357,9 +451,17 @@ function showError(error) {
     'backup-changed': 'backupChanged',
     'backup-workspace-required': 'backupWorkspaceRequired',
     'backup-root-mapping': 'backupRootMapping',
+    'backup-exclusion-mapping': 'backupExclusionMapping',
     'backup-import-pending': 'backupImportPending',
     'backup-import-changed': 'backupImportChanged',
     'safeguard-settings-changed': 'safeguardSettingsChanged',
+    'overwrite-changed': 'overwriteChanged',
+    'overwrite-empty-workspace': 'overwriteEmptyWorkspace',
+    'scope-folder-required': 'scopeFolderRequired',
+    'scope-folder-missing': 'scopeFolderMissing',
+    'scope-folder-excluded': 'scopeFolderExcluded',
+    'workspace-scope-changed': 'workspaceScopeChanged',
+    'exclude-identity-unknown': 'excludeIdentityUnknown',
   };
   element('notice').textContent = backupErrors[error.code] ? t(backupErrors[error.code], message) : message;
   element('notice').hidden = false;
@@ -449,6 +551,55 @@ function renderBackups(backups) {
   }
 }
 
+function renderExcludedFolders(folders) {
+  const list = element('excluded-folders-list');
+  list.replaceChildren();
+  if (!folders.length) {
+    list.append(row(t('excludeEmpty', '暂无可排除的本地文件夹'), t('excludeEmptyHelp', '根目录本身不可排除，可在书签栏或其他收藏夹下创建子文件夹。')));
+    element('save-excluded-folders').hidden = true;
+    return;
+  }
+  for (const folder of folders) {
+    const label = document.createElement('label');
+    label.className = 'check-row';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = folder.id;
+    input.checked = Boolean(folder.isExcluded);
+    const body = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = folder.path;
+    const detail = document.createElement('small');
+    detail.textContent = messageText('excludeFolderChildren', folder.childCount);
+    body.append(title, detail);
+    label.append(input, body);
+    list.append(label);
+  }
+  element('save-excluded-folders').hidden = false;
+}
+
+function showOverwritePreview(preview) {
+  pendingOverwrite = preview;
+  element('overwrite-preview').hidden = false;
+  const dirLabel = preview.direction === 'push'
+    ? t('overwritePushTitle', '以本端覆盖工作区')
+    : t('overwritePullTitle', '以工作区覆盖本端');
+  element('overwrite-preview-title').textContent = `${t('overwritePreviewTitle', '单向覆盖影响预览')} · ${dirLabel}`;
+  const countChanges = plan => t('backupChangeCounts',
+    `新增 ${plan.creates}，更新 ${plan.updates}，移动 ${plan.moves}，删除 ${plan.removes}，重排 ${plan.reorders}。`,
+    [plan.creates, plan.updates, plan.moves, plan.removes, plan.reorders].map(String));
+  const local = `${t('backupLocalChanges', '本端预计变更')} · ${countChanges(preview.plan)}`;
+  const shared = `${t('backupSharedChanges', '工作区预计变更')} · ${countChanges(preview.workspacePlan)}`;
+  element('overwrite-preview-summary').textContent = `${local} ${shared}`;
+  const list = element('overwrite-preview-list');
+  list.replaceChildren();
+  for (const item of preview.details || []) list.append(planRow(item));
+  for (const item of preview.workspacePlan?.details || []) list.append(planRow(item));
+  if (!preview.plan.total && !preview.workspacePlan.total) {
+    list.append(row(t('overwriteNoChange', '当前本端与共享工作区已完全一致。'), ''));
+  }
+}
+
 element('choose').onclick = () => runAction(async () => {
   await closePicker();
   const handle = await window.showDirectoryPicker({ mode: 'readwrite', id: 'bookmark-sync-shared-directory' });
@@ -456,8 +607,8 @@ element('choose').onclick = () => runAction(async () => {
   await database.set(directoryKey, handle);
   try {
     const info = await command('inspectDirectory', { settings: { directoryKey } });
-    if (info.mode === 'hub' || info.mode === 'empty') {
-      openPicker(info, directoryKey);
+    if (info.mode === 'hub' || info.mode === 'empty' || info.workspace?.scope === 'folder') {
+      await openPicker(info, directoryKey);
       return;
     }
     const label = !view?.config?.workspace || settings().label === defaultLabel
@@ -478,17 +629,74 @@ element('choose').onclick = () => runAction(async () => {
 element('switch-workspace').onclick = () => runAction(async () => {
   await closePicker();
   const info = await command('inspectDirectory');
-  openPicker(info, null);
+  await openPicker(info, null);
 });
+element('new-workspace-scope').onchange = () => {
+  const hasScoped = (pendingPicker?.info?.workspaces || []).some(item => item.workspace.scope === 'folder') ||
+    pendingPicker?.info?.workspace?.scope === 'folder';
+  element('picker-scope-row').hidden = element('new-workspace-scope').value !== 'folder' && !hasScoped;
+};
 element('picker-cancel').onclick = () => runAction(async () => { await closePicker(); });
 element('connect-single').onclick = () => runAction(async () => {
   const workspaceName = element('new-workspace-name').value.trim() || undefined;
-  await connectWorkspace({ workspaceSlug: null, workspaceName, connection: 'single' });
+  const workspaceScope = element('new-workspace-scope').value;
+  const scopeChoice = workspaceScope === 'folder' ? pickerScopeOptions() : {};
+  await connectWorkspace({ workspaceSlug: null, workspaceName, workspaceScope, connection: 'single', ...scopeChoice });
 });
 element('create-workspace').onclick = () => runAction(async () => {
   const workspaceName = element('new-workspace-name').value.trim();
   if (!workspaceName) throw new Error(t('workspaceNameRequired'));
-  await connectWorkspace({ workspaceName, connection: 'new' });
+  const workspaceScope = element('new-workspace-scope').value;
+  const scopeChoice = workspaceScope === 'folder' ? pickerScopeOptions() : {};
+  await connectWorkspace({ workspaceName, workspaceScope, connection: 'new', ...scopeChoice });
+});
+element('refresh-scope-folders').onclick = () => runAction(async () => {
+  const folders = await loadLocalFolders();
+  populateScopeSelect(element('scope-folder-select'), folders, { includeCreate: true, selectedId: view?.config?.scopeFolderId || null });
+  element('apply-scope-folder').hidden = false;
+  if (view) render(view);
+});
+element('apply-scope-folder').onclick = () => runAction(async () => {
+  const value = element('scope-folder-select').value;
+  const scopeChoice = !value || value === '__create__' ? { createScopeFolder: true } : { scopeFolderId: value };
+  const next = await confirmConnection({
+    ...settings(), ...scopeChoice,
+    expectedWorkspaceId: view?.config.workspace?.id,
+    expectedConnectionRevision: view?.config.connectionRevision || null,
+  });
+  if (!next) return;
+  render(next, { resetWorkspaceName: true, resetSafeguard: true });
+});
+element('load-excluded-folders').onclick = () => runAction(async () => {
+  renderExcludedFolders(await loadLocalFolders());
+});
+element('save-excluded-folders').onclick = () => runAction(async () => {
+  const selected = [...element('excluded-folders-list').querySelectorAll('input[type=checkbox]:checked')].map(box => box.value);
+  const next = await command('setExcludedFolders', { nativeIds: selected });
+  render(next);
+  renderExcludedFolders(await loadLocalFolders());
+});
+element('preview-overwrite-push').onclick = () => runAction(async () => {
+  showOverwritePreview(await command('previewOverwrite', { options: { direction: 'push' } }));
+});
+element('preview-overwrite-pull').onclick = () => runAction(async () => {
+  showOverwritePreview(await command('previewOverwrite', { options: { direction: 'pull' } }));
+});
+element('overwrite-cancel').onclick = () => {
+  pendingOverwrite = null;
+  element('overwrite-preview').hidden = true;
+};
+element('overwrite-confirm').onclick = () => runAction(async () => {
+  if (!pendingOverwrite) return;
+  const promptKey = pendingOverwrite.direction === 'push' ? 'overwritePushPrompt' : 'overwritePullPrompt';
+  if (!window.confirm(t(promptKey))) return;
+  const next = await command('executeOverwrite', {
+    options: { direction: pendingOverwrite.direction, consentKey: pendingOverwrite.key },
+    recovery: recoveryQuery(),
+  });
+  pendingOverwrite = null;
+  element('overwrite-preview').hidden = true;
+  render(next);
 });
 element('grant').onclick = () => runAction(async () => {
   const handle = await database.get('directory');

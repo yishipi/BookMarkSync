@@ -71,6 +71,7 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const REPLICA_NAME = /^replica-([a-zA-Z0-9_-]{8,100})(?:\.([a-f0-9-]{36}))?\.json$/;
 const WORKSPACE_MARKER = 'BookMarkSync.workspace.json';
+const FOLDER_WORKSPACE_SCHEMA = 2;
 const HUB_MARKER = 'BookMarkSync.hub.json';
 const WORKSPACES_DIR = 'workspaces';
 const UNCOMMITTED = Symbol('uncommitted file');
@@ -315,7 +316,10 @@ export class DirectoryExchange {
     };
   }
 
-  async workspace({ create = false, name, updateName = false, expectedId } = {}) {
+  async workspace({ create = false, name, scope, updateName = false, expectedId } = {}) {
+    if (scope !== undefined && !['full', 'folder'].includes(scope)) {
+      throw new Error('工作区同步范围无效，请选择全部书签或指定文件夹。');
+    }
     const marker = WORKSPACE_MARKER;
     const cleanName = sanitizeWorkspaceName(name);
     const canInitialize = create && !expectedId && !this.workspaceSlug;
@@ -325,22 +329,39 @@ export class DirectoryExchange {
     if (existing !== undefined) {
       const validated = validateWorkspace(existing);
       if (expectedId && validated.id !== expectedId) throw new Error('工作区已变化，请重新选择。');
-      if (updateName && cleanName !== undefined && cleanName !== (validated.name || '')) {
+      const upgrade = validated.scope === 'folder' && validated.schema === 1;
+      const rename = updateName && cleanName !== undefined && cleanName !== (validated.name || '');
+      if (upgrade || rename) {
         const updated = { ...validated };
-        if (cleanName) updated.name = cleanName;
-        else delete updated.name;
+        // Upgrade preview-build markers before using their replicas so older clients reject them.
+        if (upgrade) updated.schema = FOLDER_WORKSPACE_SCHEMA;
+        if (rename) {
+          if (cleanName) updated.name = cleanName;
+          else delete updated.name;
+        }
         await this.write(marker, updated);
-        return validateWorkspace(await this.read(marker));
+        const committed = validateWorkspace(await this.read(marker));
+        if (committed.id !== validated.id || committed.scope !== validated.scope || committed.schema !== updated.schema) {
+          throw new Error('工作区标识已变化，请重新选择。');
+        }
+        return committed;
       }
       return validated;
     }
     if (!create || expectedId) throw new Error('共享目录的工作区标识文件丢失，请恢复该文件，或重新选择目录并检查合并预览。');
     const created = {
-      schema: 1, type: 'BookMarkSync', id: crypto.randomUUID(),
+      schema: scope === 'folder' ? FOLDER_WORKSPACE_SCHEMA : 1, type: 'BookMarkSync', id: crypto.randomUUID(),
       ...(cleanName ? { name: cleanName } : {}),
+      ...(scope === 'folder' ? { scope: 'folder' } : {}),
       createdAt: Date.now(),
     };
-    if (canInitialize) return initializeSingle(this.rootHandle, created);
+    if (canInitialize) {
+      const workspace = await initializeSingle(this.rootHandle, created);
+      if (workspace.scope === 'folder' && workspace.schema === 1) {
+        return this.workspace({ expectedId: workspace.id });
+      }
+      return workspace;
+    }
     let hasData = false;
     try { hasData = await hasReplicaData(await this.targetHandle()); }
     catch (error) {
@@ -863,10 +884,14 @@ function validateHub(value) {
 }
 
 function validateWorkspace(value) {
-  if (value?.schema !== 1 || value.type !== 'BookMarkSync' ||
+  if ((value?.schema !== 1 && !(value?.schema === FOLDER_WORKSPACE_SCHEMA && value.scope === 'folder')) ||
+    value.type !== 'BookMarkSync' ||
     !/^[a-f0-9-]{36}$/.test(value.id)) throw new Error('所选目录的工作区标识无效，请选择正确的共享目录。');
   if (value.name !== undefined && (typeof value.name !== 'string' || value.name.length > 60)) {
     throw new Error('所选目录的工作区名称无效，请检查 BookMarkSync.workspace.json。');
+  }
+  if (value.scope !== undefined && !['full', 'folder'].includes(value.scope)) {
+    throw new Error('所选目录的工作区同步范围无效，请检查 BookMarkSync.workspace.json。');
   }
   return value;
 }

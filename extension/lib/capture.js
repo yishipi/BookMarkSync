@@ -15,10 +15,11 @@ export function knownPhysicalRoots(state) {
 
 // Preserve valid browser identities and record changes outside the current replay.
 export async function captureLocal(state, snapshot, now = Date.now()) {
+  refreshExcludedFolders(state, snapshot);
   const previous = state.observed;
   const pending = state.pendingApply;
   const bindings = {};
-  const occupied = new Set(ROOTS);
+  const occupied = new Set([...ROOTS, ...(state.config.excludedRecordIds || [])]);
   const local = {};
   const initial = previous === null;
   const empty = Object.keys(state.records).length === 0;
@@ -110,7 +111,7 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
     const visible = root.children;
     const present = new Set(visible);
     let index = 0;
-    root.children = (state.records[role]?.children?.value || []).flatMap(id =>
+    root.children = (previous[role]?.children || []).flatMap(id =>
       heldChildren.has(id) ? [id] : present.has(id) ? [visible[index++]] : []);
     root.children.push(...visible.slice(index));
   }
@@ -128,14 +129,24 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
       return order;
     }
     if (!old) return undefined;
-    return captureFolderOrder(id, local, previous, savedOrder, expected?.children[id] || [], pending);
+    return captureFolderOrder(state, id, local, previous, expected?.children[id] || [], pending);
   }
 
   for (const [id, node] of Object.entries(local)) {
     const old = previous && Object.hasOwn(previous, id) ? previous[id] : undefined;
     if (ROOTS.includes(id)) {
       const children = captureChildren(id, node, old);
-      if (children) changeFields(state, id, { children }, now);
+      if (children) {
+        if (!old) {
+          for (const nativeId of node.nativeIds) {
+            const order = childrenInFolder(local, id, nativeId);
+            if (order.some(child => !Object.hasOwn(state.records, child))) {
+              rememberRootOrder(state, id, node, nativeId, order);
+            }
+          }
+        }
+        changeFields(state, id, { children }, now);
+      }
       continue;
     }
     const record = Object.hasOwn(state.records, id) ? state.records[id] : undefined;
@@ -168,6 +179,9 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
     }
   }
   state.bindings = bindings;
+  for (const [nativeId, draft] of Object.entries(state.rootOrderDrafts || {})) {
+    if (!availableRoots.has(nativeId)) draft.held = true;
+  }
   // Keep absent physical roots in the inventory even if they were empty.
   const knownRoots = knownPhysicalRoots(state);
   state.nativeRoots = Object.fromEntries(ROOTS.map(role => [
@@ -178,10 +192,175 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
   return local;
 }
 
+// Track private native items from the same snapshot used to capture public edits.
+export function refreshExcludedFolders(state, snapshot, { deferIdentities = false } = {}) {
+  const requested = snapshot.excludedNativeIds;
+  const previous = new Map((state.config.excludedFolders || []).map(entry => [entry.nativeId, entry]));
+  if (!requested || (!requested.length && !previous.size)) return;
+
+  const native = new Map();
+  const index = (nodes, rootNativeId) => {
+    for (const node of writableChildren(nodes)) {
+      native.set(node.id, { node, rootNativeId });
+      index(node.children, rootNativeId);
+    }
+  };
+  const physicalRoots = new Set(snapshot.roots.filter(root => !root.virtual).map(root => root.id));
+  for (const root of writableChildren(snapshot.tree?.[0]?.children)) {
+    if (snapshot.scope === 'folder' || physicalRoots.has(root.id)) index(root.children, root.id);
+  }
+  const selected = requested.filter(nativeId => {
+    const folder = native.get(nativeId)?.node;
+    return folder ? folder.url === undefined && !ROOTS.includes(state.bindings[nativeId]) : previous.has(nativeId);
+  });
+  if (deferIdentities) {
+    // During first-join preview the workspace records haven't been merged into
+    // local state. Keep the cached identities for the first real capture.
+    for (const nativeId of selected) {
+      if (!previous.has(nativeId)) {
+        previous.set(nativeId, { nativeId, title: native.get(nativeId).node.title || '未命名文件夹' });
+      }
+    }
+    state.config.excludedNativeIds = selected;
+    state.config.excludedFolders = [...previous.values()];
+    return;
+  }
+
+  const prior = new Map();
+  const legacy = new Set([...previous.values()].filter(entry =>
+    entry.recordId && (entry.legacy || !entry.detachedRecords)).map(entry => entry.nativeId));
+  for (const entry of previous.values()) {
+    for (const binding of entry.detachedRecords || []) prior.set(binding[0], binding);
+  }
+  if (legacy.size) {
+    const logicalChildren = new Map();
+    for (const [id, record] of Object.entries(state.records)) {
+      if (ROOTS.includes(id) || record.deleted.value) continue;
+      const parent = record.parent.value;
+      if (!logicalChildren.has(parent)) logicalChildren.set(parent, []);
+      logicalChildren.get(parent).push(id);
+    }
+    for (const nativeId of legacy) {
+      const { recordId } = previous.get(nativeId);
+      if (!prior.has(nativeId)) prior.set(nativeId, [nativeId, recordId]);
+      matchLegacyExclusions(native.get(nativeId)?.node, recordId, state.records, logicalChildren, prior);
+    }
+    const requestedIds = new Set(selected);
+    for (const nativeId of selected) {
+      if (prior.has(nativeId) || Object.hasOwn(state.bindings, nativeId)) continue;
+      const item = native.get(nativeId)?.node;
+      if (!item || item.url !== undefined) continue;
+      for (let parentId = item.parentId; parentId; parentId = native.get(parentId)?.node.parentId) {
+        if (legacy.has(parentId) && !requestedIds.has(parentId)) {
+          throw Object.assign(new Error('旧排除目录中的子目录无法唯一匹配，已保留原排除范围。'),
+            { code: 'exclude-identity-unknown' });
+        }
+      }
+    }
+  }
+
+  const hiddenNativeIds = new Set();
+  const detachedIds = new Set();
+  const next = [];
+  function exclude(node, detached) {
+    hiddenNativeIds.add(node.id);
+    const bound = Object.hasOwn(state.bindings, node.id) ? state.bindings[node.id] : undefined;
+    const id = bound || prior.get(node.id)?.[1];
+    const saved = id && Object.hasOwn(state.observed || {}, id) ? state.observed[id] : prior.get(node.id)?.[2];
+    if (compatibleBinding(state.records, node, id, saved)) {
+      const binding = [node.id, id, saved];
+      detached.set(node.id, binding);
+      prior.set(node.id, binding);
+      detachedIds.add(id);
+      delete state.bindings[node.id];
+    }
+    for (const child of writableChildren(node.children)) exclude(child, detached);
+  }
+  for (const nativeId of selected) {
+    const old = previous.get(nativeId);
+    const folder = native.get(nativeId)?.node;
+    const detached = new Map();
+    for (const pair of old?.detachedRecords || (old?.recordId ? [[nativeId, old.recordId]] : [])) {
+      if (!native.has(pair[0])) {
+        detached.set(pair[0], pair);
+        detachedIds.add(pair[1]);
+      }
+    }
+    if (folder) exclude(folder, detached);
+    next.push({ nativeId, recordId: detached.get(nativeId)?.[1] || null,
+      title: folder ? (folder.title || '未命名文件夹') : old.title, detachedRecords: [...detached.values()],
+      ...(legacy.has(nativeId) && { legacy: true }) });
+  }
+
+  // Return visible items to their previous identities. The saved baseline
+  // distinguishes local edits made while private from newer remote values.
+  const scopeRoot = snapshot.scopeFolderId;
+  for (const [nativeId, id, saved] of prior.values()) {
+    const item = native.get(nativeId);
+    if (!item || hiddenNativeIds.has(nativeId) || detachedIds.has(id) ||
+      !compatibleBinding(state.records, item.node, id, saved)) continue;
+    if (scopeRoot && !insideFolder(native, item.node, scopeRoot)) continue;
+    state.bindings[nativeId] = id;
+    if (state.observed && !Object.hasOwn(state.observed, id)) {
+      state.observed[id] = saved || { ...values(state.records[id]), nativeId, rootNativeId: item.rootNativeId,
+        dateAdded: item.node.dateAdded || 0 };
+    }
+  }
+  if (state.observed && detachedIds.size) {
+    for (const id of detachedIds) delete state.observed[id];
+    for (const node of Object.values(state.observed)) {
+      if (node.children.length) node.children = node.children.filter(id => !detachedIds.has(id));
+    }
+  }
+  state.config.excludedFolders = next;
+  state.config.excludedNativeIds = next.map(entry => entry.nativeId);
+  state.config.excludedRecordIds = [...detachedIds];
+}
+
+function insideFolder(native, node, rootId) {
+  for (let parent = node.parentId; parent; parent = native.get(parent)?.node.parentId) {
+    if (parent === rootId) return true;
+  }
+  return false;
+}
+
+function writableChildren(nodes) {
+  return (nodes || []).filter(node => !node.unmodifiable && node.folderType !== 'managed');
+}
+
+function compatibleBinding(records, node, id, saved) {
+  return id && !ROOTS.includes(id) && Object.hasOwn(records, id) &&
+    records[id].kind.value === (node.url === undefined ? 'folder' : 'bookmark') &&
+    (!saved?.dateAdded || !node.dateAdded || saved.dateAdded === node.dateAdded);
+}
+
+// Older configurations recorded only the excluded folder ID. Recover exact,
+// unique child matches under the same known parent without guessing duplicates.
+function matchLegacyExclusions(folder, parentId, records, logicalChildren, prior) {
+  const logical = new Map();
+  for (const id of logicalChildren.get(parentId) || []) {
+    const { title, url } = values(records[id]);
+    const key = JSON.stringify([title, url]);
+    logical.set(key, logical.has(key) ? null : id);
+  }
+  const local = new Map();
+  for (const node of writableChildren(folder?.children)) {
+    const key = JSON.stringify([node.title, node.url ?? null]);
+    local.set(key, local.has(key) ? null : node);
+  }
+  for (const [key, node] of local) {
+    const id = logical.get(key);
+    if (!node || !id || prior.has(node.id)) continue;
+    prior.set(node.id, [node.id, id]);
+    if (node.url === undefined) matchLegacyExclusions(node, id, records, logicalChildren, prior);
+  }
+}
+
 // Update only the slots a changed physical folder can observe. The order in
 // which the browser happens to enumerate its local/account roots is irrelevant.
-function captureFolderOrder(id, local, previous, savedOrder, desired, pending) {
+function captureFolderOrder(state, id, local, previous, desired, pending) {
   const node = local[id];
+  const savedOrder = state.records[id].children.value;
   let order;
   for (const nativeId of node.nativeIds || [node.nativeId]) {
     const children = childrenInFolder(local, id, nativeId);
@@ -191,12 +370,20 @@ function captureFolderOrder(id, local, previous, savedOrder, desired, pending) {
     if (!pending && !node.nativeIds) return children;
     order ??= pending ? mergeChildOrder(savedOrder, desired) : savedOrder;
     const replayed = pending && matchesApplyOrder(children, prior, desired, local, nativeId, pending);
+    if (node.nativeIds && !replayed) rememberRootOrder(state, id, node, nativeId, children);
     order = mergeChildOrder(order, children, !replayed);
   }
   if (!order || pending) return order;
   const present = new Set(node.children);
   const departed = new Set(previous[id].children.filter(child => !present.has(child)));
   return order.filter(child => !departed.has(child));
+}
+
+// Retain the native edit if its physical root disappears before publication.
+function rememberRootOrder(state, role, root, nativeId, children) {
+  if (root.virtualNativeIds.includes(nativeId)) return;
+  const drafts = state.rootOrderDrafts ||= Object.create(null);
+  drafts[nativeId] = { role, children, held: !!drafts[nativeId]?.held };
 }
 
 // Recognize the target, either side of the last native move, or appends that

@@ -43,7 +43,9 @@
   "tests/helpers.js",
   "tests/in-flight.test.js",
   "tests/multi-profile.test.js",
+  "tests/overwrite.test.js",
   "tests/reliability.test.js",
   "tests/safeguard.test.js",
+  "tests/scope-and-exclude.test.js",
   "tests/sync.test.js"
 ]

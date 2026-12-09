@@ -102,6 +102,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     listBackups: () => engine.listBackups(),
     previewBackupRestore: () => engine.previewBackupRestore(message.options || {}),
     restoreBackup: () => engine.restoreBackup({ ...(message.options || {}), recoveryOptions: recovery }),
+    previewOverwrite: () => engine.previewOverwrite(message.options || {}),
+    executeOverwrite: () => engine.executeOverwrite({ ...(message.options || {}), recoveryOptions: recovery }),
+    listLocalFolders: () => engine.listLocalFolders(),
+    setExcludedFolders: () => engine.setExcludedFolders(message.nativeIds || []),
     resumeFolderImport: () => engine.resumeFolderImport(recovery),
     discardFolderImport: () => engine.discardFolderImport(message.taskId, recovery),
     export: () => engine.exportBackup(),
@@ -110,7 +114,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   // Status reads committed local state and must stay available during directory I/O.
   const response = message.type === 'status' ? commands.status() : enqueue(async () => {
     const result = await commands[message.type]();
-    if (!['export', 'inspectDirectory', 'listBackups', 'previewBackupRestore'].includes(message.type)) {
+    if (!['export', 'inspectDirectory', 'listBackups', 'previewBackupRestore', 'previewOverwrite', 'listLocalFolders'].includes(message.type)) {
       await ensureAlarm();
       await showStatus(result);
     }

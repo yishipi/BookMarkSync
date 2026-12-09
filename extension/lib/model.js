@@ -92,12 +92,13 @@ function nextRegister(state, value, now) {
   return { value: structuredClone(value), stamp: { time, tick, actor, seq }, seen };
 }
 
-export function changeFields(state, id, values, now = Date.now()) {
+// A projected order can replace concurrent versions even when its value matches.
+export function changeFields(state, id, values, now = Date.now(), { replaceOrderVersions = false } = {}) {
   if (!Object.hasOwn(state.records, id)) state.records[id] = {};
   const record = state.records[id];
   for (const [field, value] of Object.entries(values)) {
     const previous = record[field];
-    if (sameValue(previous?.value, value)) continue;
+    if (sameValue(previous?.value, value) && !(replaceOrderVersions && field === 'children' && previous?.versions)) continue;
     const register = nextRegister(state, value, now);
     if (state.editActor && field === 'children' && (ROOTS.includes(id) || record.kind?.value === 'folder')) {
       // Retain the exact legacy orders observed by an edit. Its vector alone

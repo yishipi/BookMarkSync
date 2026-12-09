@@ -11,10 +11,11 @@ export class BrowserBookmarks {
   constructor(api) { this.api = api; }
 
   // A workspace switch recognizes temporary virtual roots from the old checkpoint.
-  async read(bindings = {}, applyId, { stagedBindingsOnly = false } = {}) {
+  async read(bindings = {}, applyId, { stagedBindingsOnly = false, scope = 'full', scopeFolderId = null, excludedNativeIds = [] } = {}) {
     const tree = await this.api.getTree();
     const roots = [];
     let ignored = 0;
+    const excludedSet = new Set(excludedNativeIds || []);
     function convert(node, root) {
       if (isManaged(node)) {
         ignored++;
@@ -25,6 +26,10 @@ export class BrowserBookmarks {
       let virtualRoot = ROOTS.includes(boundRole) && (!stagedBindingsOnly || staged?.[2] === boundRole)
         ? boundRole : null;
       if (!virtualRoot && staged && staged[1] === applyId) virtualRoot = staged[2];
+      if (!root && !virtualRoot && node.url === undefined && excludedSet.has(node.id)) {
+        ignored++;
+        return null;
+      }
       if (virtualRoot && !root) {
         const virtual = convert(node, virtualRoot);
         virtual.virtual = true;
@@ -43,13 +48,74 @@ export class BrowserBookmarks {
     }
     const browserRoots = tree[0]?.children;
     if (!browserRoots?.length) throw new Error('浏览器暂时没有返回书签根目录，稍后重试。');
+    if (scope === 'folder') {
+      const target = scopeFolderId ? findWritableFolder(browserRoots, scopeFolderId) : null;
+      if (!target) {
+        throw Object.assign(new Error('绑定的同步文件夹不存在或已被移除，同步已暂停。请在设置页重新选择同步文件夹，本地与工作区书签均已保留。'),
+          { code: 'scope-folder-missing' });
+      }
+      if (excludedSet.size && !findWritableFolder(browserRoots, scopeFolderId, 0, excludedSet)) {
+        throw Object.assign(new Error('该文件夹位于本地排除范围内，请选择其他同步文件夹。'),
+          { code: 'scope-folder-excluded' });
+      }
+      roots.push(convert(target, 'root:toolbar'));
+      return { roots: roots.filter(Boolean), ignored, tree, scope: 'folder', scopeFolderId, excludedNativeIds };
+    }
     for (const [index, node] of browserRoots.entries()) {
       const role = rootRole(node, index);
       if (!role || isManaged(node)) { ignored++; continue; }
       roots.push(convert(node, role));
     }
-    return { roots: roots.filter(Boolean), ignored, tree };
+    return { roots: roots.filter(Boolean), ignored, tree, scope: 'full', scopeFolderId: null, excludedNativeIds };
   }
+
+  async listFolders(state = {}) {
+    const tree = await this.api.getTree();
+    const browserRoots = tree[0]?.children || [];
+    const bindings = state.bindings || {};
+    const excluded = new Set(state.config?.excludedNativeIds || []);
+    const scopeFolderId = state.config?.scopeFolderId || null;
+    const folders = [];
+    const walk = (nodes, parentPath, root, depth) => {
+      for (const node of nodes) {
+        if (isManaged(node) || node.url !== undefined) continue;
+        if (ROOTS.includes(bindings[node.id])) continue;
+        const title = node.title || '未命名文件夹';
+        const path = parentPath ? `${parentPath} / ${title}` : title;
+        const children = (node.children || []).filter(child => !isManaged(child));
+        folders.push({
+          id: node.id, title, path, root, depth, childCount: children.length,
+          isExcluded: excluded.has(node.id), isScopeTarget: node.id === scopeFolderId,
+        });
+        walk(children, path, root, depth + 1);
+      }
+    };
+    for (const [index, rootNode] of browserRoots.entries()) {
+      const role = rootRole(rootNode, index);
+      if (!role || isManaged(rootNode)) continue;
+      walk(rootNode.children || [], ROOT_NAMES[role] || rootNode.title || role, role, 0);
+    }
+    return folders;
+  }
+
+  async createScopeFolder(title, parentRole = 'root:toolbar') {
+    const tree = await this.api.getTree();
+    const browserRoots = tree[0]?.children || [];
+    const writable = browserRoots
+      .map((node, index) => ({ node, role: rootRole(node, index) }))
+      .filter(({ node, role }) => role && !isManaged(node));
+    const parent = writable.find(item => item.role === parentRole)?.node ||
+      writable.find(item => item.role === 'root:toolbar')?.node ||
+      writable.find(item => item.role === 'root:other')?.node ||
+      writable[0]?.node;
+    if (!parent) throw new Error('没有可写的收藏夹根目录。');
+    const cleanTitle = (String(title || '').trim().slice(0, 80)) || 'BookMarkSync 共享';
+    const created = await this.api.create({ parentId: parent.id, title: cleanTitle });
+    return { id: created.id, title: created.title };
+  }
+
+  // Native remove refuses non-empty folders, including a failed setup folder the user has filled.
+  async removeEmptyScopeFolder(id) { await this.api.remove(id); }
 
   // Count membership changes per item and actual reorders per physical folder.
   async plan(state, target) {
@@ -81,7 +147,8 @@ export class BrowserBookmarks {
   removalScope(state, target) {
     const current = state.observed || {};
     const roots = new Set(ROOTS.flatMap(role => current[role]?.nativeIds || []));
-    const eligible = Object.keys(current).filter(id => !ROOTS.includes(id) && roots.has(current[id].rootNativeId));
+    const excluded = new Set(state.config?.excludedRecordIds || []);
+    const eligible = Object.keys(current).filter(id => !ROOTS.includes(id) && !excluded.has(id) && roots.has(current[id].rootNativeId));
     return { baseline: eligible.length, ids: eligible.filter(id => !Object.hasOwn(target.nodes, id)) };
   }
 
@@ -129,7 +196,8 @@ export class BrowserBookmarks {
   // Apply merged changes and checkpoint browser operations needed for recovery.
   async apply(state, target, { saveProgress, saveLateEdits, saveReorders }) {
     const applyId = state.pendingApply.id;
-    const snapshot = await this.read(state.bindings, applyId);
+    const readOpts = bookmarkReadOptions(state);
+    const snapshot = await this.read(state.bindings, applyId, readOpts);
     const api = this.api;
     async function finalizeVirtualRoot(nativeId, role) {
       // Once the staging title disappears, the durable binding identifies the root.
@@ -280,7 +348,7 @@ export class BrowserBookmarks {
       if (!removed) break;
     }
     // A scoped recovery applies only the selected records. Normal sync owns shared ordering.
-    if (restoring) return this.read(state.bindings, applyId);
+    if (restoring) return this.read(state.bindings, applyId, readOpts);
     for (const [parent, ids] of Object.entries(target.children)) {
       const parents = ROOTS.includes(parent) ? (rootMap.get(parent) || []).map(root => root.id) : [native.get(parent)].filter(Boolean);
       for (const parentId of parents) {
@@ -295,7 +363,7 @@ export class BrowserBookmarks {
         await reorderChildren(this.api, state, parentId, children, desired, saveReorders);
       }
     }
-    return this.read(state.bindings, applyId);
+    return this.read(state.bindings, applyId, readOpts);
   }
 
   // Continue the same isolated folder. Its existing children are the durable
@@ -380,18 +448,25 @@ export function backupRootMappings(snapshot) {
 }
 
 // Keep the native backup layout while excluding branches the extension cannot restore.
-export function writableBackupTree({ tree, roots }) {
-  const physicalRoots = new Map(roots.filter(root => !root.virtual).map(root => [root.id, root.root]));
+export function writableBackupTree({ tree, roots, scope, scopeFolderId }, { excludedNativeIds = [] } = {}) {
+  const excludedSet = new Set(excludedNativeIds || []);
   const stagedTitles = new Map(roots.filter(root => root.staged).map(root => [root.id, root.title]));
+  function copyWritable(node, isRoot = false) {
+    if (isManaged(node)) return null;
+    if (!isRoot && excludedSet.has(node.id)) return null;
+    if (!node.children) return node;
+    return { ...node, title: stagedTitles.get(node.id) ?? node.title, children: node.children.map(child => copyWritable(child)).filter(Boolean) };
+  }
+  if (scope === 'folder') {
+    const folder = scopeFolderId ? findWritableFolder(tree[0]?.children || [], scopeFolderId) : null;
+    if (!folder) throw new Error('没有可写的收藏夹根目录。');
+    return [{ ...tree[0], children: [{ ...copyWritable(folder, true), folderType: 'bookmarks-bar' }] }];
+  }
+  const physicalRoots = new Map(roots.filter(root => !root.virtual).map(root => [root.id, root.root]));
   const children = tree[0].children.filter(node => physicalRoots.has(node.id));
   if (!children.length) throw new Error('没有可写的收藏夹根目录。');
-  function copyWritable(node) {
-    if (isManaged(node)) return null;
-    if (!node.children) return node;
-    return { ...node, title: stagedTitles.get(node.id) ?? node.title, children: node.children.map(copyWritable).filter(Boolean) };
-  }
   return [{ ...tree[0], children: children.map(node => ({
-    ...copyWritable(node),
+    ...copyWritable(node, true),
     // Older browsers may identify a role by position. Preserve it after filtering roots.
     folderType: node.folderType || ROOT_TYPES[physicalRoots.get(node.id)],
   })) }];
@@ -411,16 +486,22 @@ export function backupRecordIds(state, snapshot) {
   return ids;
 }
 
-// Match captureLocal's treatment of absent account roots and deleted virtual roots.
+// Match captureLocal's treatment of absent account roots, deleted virtual roots, and local exclusions.
 export function backupCoverage(state, snapshot) {
   const visible = new Set(snapshot.roots.map(root => root.id));
   const virtual = new Set(ROOTS.flatMap(role => state.observed?.[role]?.virtualNativeIds || []));
-  const unavailableIds = Object.entries(state.observed || {}).flatMap(([id, node]) =>
-    !ROOTS.includes(id) && !visible.has(node.rootNativeId) && !virtual.has(node.rootNativeId) ? [id] : []);
+  const unavailableSet = new Set(Object.entries(state.observed || {}).flatMap(([id, node]) =>
+    !ROOTS.includes(id) && !visible.has(node.rootNativeId) && !virtual.has(node.rootNativeId) ? [id] : []));
+  for (const id of state.config?.excludedRecordIds || []) {
+    if (!ROOTS.includes(id) && Object.hasOwn(state.records || {}, id) && !state.records[id].deleted?.value) {
+      unavailableSet.add(id);
+    }
+  }
+  const unavailableIds = [...unavailableSet];
   const inventory = knownPhysicalRoots(state);
   const incompleteRoles = ROOTS.filter(role => inventory[role].some(id => !visible.has(id)));
   for (const id of unavailableIds) {
-    const { parent } = state.observed[id];
+    const parent = state.observed?.[id]?.parent;
     if (ROOTS.includes(parent) && !incompleteRoles.includes(parent)) incompleteRoles.push(parent);
   }
   return { workspace: state.config.workspace?.id || null,
@@ -436,18 +517,28 @@ export function projectBackupTree({ tree, virtualRoots, sourceActor, coverage, r
   const represented = new Set(browserRoots.flatMap((root, index) => !isManaged(root) ? [rootRole(root, index)] : []));
   const ambiguous = () => Object.assign(new Error('无法可靠识别快照中的收藏夹根目录，请导入到独立恢复文件夹。'),
     { code: 'backup-root-mapping' });
+  const uncertainExclusion = () => Object.assign(new Error('无法可靠识别此备份中的本地排除目录，整树回滚已停止。'),
+    { code: 'backup-exclusion-mapping' });
+  const scope = backupExclusionScope(state.config, snapshot, coverage?.workspace);
+  const backupIdentities = new Map(recordIds);
+  if (scope && !coverage?.workspace && sourceActor !== state.actor) throw uncertainExclusion();
+  if (scope?.foreign && (!scope.knownRoots || !backupIdentities.size)) throw uncertainExclusion();
   const live = materialize(state);
   if ((coverage?.unavailableIds.length || coverage?.incompleteRoles?.length) &&
     coverage.workspace !== state.config.workspace.id) throw ambiguous();
   const currentCoverage = backupCoverage(state, snapshot);
-  const unavailable = new Set([...currentCoverage.unavailableIds, ...(coverage?.unavailableIds || [])]);
+  const excluded = new Set(state.config.excludedRecordIds || []);
+  const unavailable = new Set([...currentCoverage.unavailableIds, ...(coverage?.unavailableIds || []),
+    ...excluded]);
   if (!coverage && sourceActor === state.actor) {
     const physical = new Set(browserRoots.map(root => root.id));
     for (const [id, node] of Object.entries(state.observed || {})) {
       if (Object.hasOwn(live.nodes, id) && !physical.has(node.rootNativeId) && !knownVirtual.has(node.rootNativeId)) unavailable.add(id);
     }
   }
-  const identities = new Map(coverage?.workspace === state.config.workspace.id ? recordIds : undefined);
+  const identities = coverage?.workspace === state.config.workspace.id ? backupIdentities : new Map();
+  const detached = new Map((state.config.excludedFolders || []).flatMap(entry => entry.detachedRecords || [])
+    .map(binding => [binding[0], binding]));
   const matchesByNativeId = new Map();
   const reserved = new Set();
   const reserve = (raw, isRoot = false) => {
@@ -455,8 +546,9 @@ export function projectBackupTree({ tree, virtualRoots, sourceActor, coverage, r
     if (!isRoot && !mappings.has(raw.id)) {
       let id = identities.get(raw.id);
       if (!id && sourceActor === state.actor && (!coverage || coverage.workspace === state.config.workspace.id)) {
-        const local = Object.hasOwn(state.bindings, raw.id) && state.bindings[raw.id];
-        const old = local && Object.hasOwn(state.observed || {}, local) && state.observed[local];
+        const binding = detached.get(raw.id);
+        const local = (Object.hasOwn(state.bindings, raw.id) && state.bindings[raw.id]) || binding?.[1];
+        const old = (local && Object.hasOwn(state.observed || {}, local) && state.observed[local]) || binding?.[2];
         if (old && old.nativeId === raw.id && old.dateAdded > 0 && old.dateAdded === raw.dateAdded) id = local;
       }
       const kind = raw.url === undefined || raw.url === null ? 'folder' : 'bookmark';
@@ -486,6 +578,8 @@ export function projectBackupTree({ tree, virtualRoots, sourceActor, coverage, r
   const children = Object.fromEntries(ROOTS.map(role => [role, []]));
   const visit = (raw, parent) => {
     if (isManaged(raw)) return null;
+    const sourceId = backupIdentities.get(raw.id);
+    if (scope?.records.has(sourceId)) return null;
     const kind = raw.url === undefined || raw.url === null ? 'folder' : 'bookmark';
     const title = raw.title || '';
     let role = mappings.get(raw.id);
@@ -506,7 +600,12 @@ export function projectBackupTree({ tree, virtualRoots, sourceActor, coverage, r
     const key = signature(parent, kind, title, url);
     const matched = (candidates.get(key) || []).find(entry => !occupied.has(entry.id));
     const knownId = matchesByNativeId.get(raw.id);
+    if (scope?.foreign && !sourceId) throw uncertainExclusion();
+    if (scope && !scope.foreign && !knownId && !matched && !identities.has(raw.id)) throw uncertainExclusion();
     const id = (!occupied.has(knownId) && knownId) || matched?.id || crypto.randomUUID();
+    if (excluded.has(id)) return null;
+    if (scope && !scope.foreign && scope.nativeIds.has(raw.id) &&
+      !Object.hasOwn(state.records, identities.get(raw.id) || '')) throw uncertainExclusion();
     const previousUrl = Object.hasOwn(state.records, id) ? state.records[id].url.value : null;
     if (normalizedUrl(previousUrl) === url) url = previousUrl;
     occupied.add(id);
@@ -537,14 +636,47 @@ export function projectBackupTree({ tree, virtualRoots, sourceActor, coverage, r
       else for (const child of live.children[id]) ids.add(child);
     }
   }
+  // An explicit historical entry can restore an absent account item. A local
+  // exclusion continues to protect the same logical record against that history.
+  const protectedIds = new Set([...unavailable].filter(id => excluded.has(id) || !Object.hasOwn(nodes, id)));
   retainUncoveredBookmarks(nodes, children, live, unavailable);
   if (ROOTS.some(role => !represented.has(role) && live.children[role].some(id => !Object.hasOwn(nodes, id)))) throw ambiguous();
   if (!coverage && sourceActor !== state.actor && Object.keys(live.nodes).some(id => !Object.hasOwn(nodes, id))) throw ambiguous();
-  return { nodes, children, repairs: [] };
+  return { nodes, children, repairs: [], unavailable: protectedIds };
+}
+
+// A portable backup uses the source workspace's logical identities. A private
+// native folder may have no record at all in the currently connected workspace.
+function backupExclusionScope(config, snapshot, sourceWorkspace) {
+  const roots = config.excludedNativeIds || [];
+  if (!roots.length) return null;
+  const nativeIds = new Set(roots);
+  function visit(nodes, excluded) {
+    for (const node of nodes || []) {
+      const hidden = excluded || nativeIds.has(node.id);
+      if (hidden) nativeIds.add(node.id);
+      visit(node.children, hidden);
+    }
+  }
+  visit(snapshot.tree?.[0]?.children, false);
+
+  const foreign = Boolean(sourceWorkspace && sourceWorkspace !== config.workspace.id);
+  if (!foreign) return { foreign, nativeIds, records: new Set(config.excludedRecordIds || []) };
+  const history = Object.hasOwn(config.workspaceExclusions || {}, sourceWorkspace)
+    ? config.workspaceExclusions[sourceWorkspace] : [];
+  const bindings = new Map();
+  for (const entry of history) {
+    const hidden = nativeIds.has(entry.nativeId);
+    if (hidden && entry.recordId) bindings.set(entry.nativeId, entry.recordId);
+    for (const [nativeId, id] of entry.detachedRecords || []) {
+      if (hidden || nativeIds.has(nativeId)) bindings.set(nativeId, id);
+    }
+  }
+  return { foreign, knownRoots: roots.every(id => bindings.has(id)), records: new Set(bindings.values()) };
 }
 
 // Keep descendants added since capture, together with any parents they need.
-function retainUncoveredBookmarks(nodes, children, live, unavailable) {
+export function retainUncoveredBookmarks(nodes, children, live, unavailable) {
   const keep = new Set([...unavailable].filter(id => Object.hasOwn(live.nodes, id)));
   for (const id of keep) {
     for (const child of live.children[id]) keep.add(child);
@@ -604,10 +736,30 @@ function isManaged(node) {
   return Boolean(node.unmodifiable || node.folderType === 'managed');
 }
 
+export function bookmarkReadOptions(state) {
+  const scope = state?.config?.workspace?.scope === 'folder' ? 'folder' : 'full';
+  return {
+    scope,
+    scopeFolderId: scope === 'folder' ? (state.config.scopeFolderId || null) : null,
+    excludedNativeIds: state.config?.excludedNativeIds || [],
+  };
+}
+
+function findWritableFolder(nodes, targetId, depth = 0, excluded) {
+  for (const node of nodes || []) {
+    if (isManaged(node) || node.url !== undefined || (depth > 0 && excluded?.has(node.id))) continue;
+    if (depth > 0 && node.id === targetId) return node;
+    const found = findWritableFolder(node.children, targetId, depth + 1, excluded);
+    if (found) return found;
+  }
+  return null;
+}
+
 function unavailableNodes(state, target, availableRoots, missing = []) {
   const unavailable = new Set(Object.entries(state.observed || {})
     .filter(([id, node]) => !ROOTS.includes(id) && !availableRoots.has(node.rootNativeId))
     .map(([id]) => id));
+  for (const id of state.config?.excludedRecordIds || []) unavailable.add(id);
   for (const id of missing) unavailable.add(id);
   let expanded = true;
   while (expanded) {

@@ -1,6 +1,6 @@
-import { captureLocal } from './capture.js';
-import { backupCoverage, backupRecordIds, backupRootMappings, folderImportPlan, projectBackupTree, sameBookmarkUrl, verifyFolderImport, writableBackupTree } from './bookmarks.js';
-import { sameRelativeOrder } from './sibling-order.js';
+import { captureLocal, refreshExcludedFolders } from './capture.js';
+import { backupCoverage, backupRecordIds, backupRootMappings, bookmarkReadOptions, folderImportPlan, projectBackupTree, retainUncoveredBookmarks, sameBookmarkUrl, verifyFolderImport, writableBackupTree } from './bookmarks.js';
+import { mergeChildOrder, sameOrder, sameRelativeOrder } from './sibling-order.js';
 import { activeReplicas, archivedReplicaIdentity, isDirectoryInterruption, isDirectoryPermissionError, replicaFileName, replicaIdentity, replicaVersion, slugifyWorkspaceName, validWorkspaceSlug, validateBackupPayload, waitForDirectory } from './storage.js';
 import { ROOTS, changeFields, digest, dismissConflict as dismissConflictModel, forkActor, freshState, makeDocument, materialize, mergeDocument, packState, restoreRecord, snapshotRecords, unpackState, validateDocument, values } from './model.js';
 
@@ -138,11 +138,15 @@ export class SyncEngine {
   }
 
   // Check consent and the merge target before committing a selected connection.
-  async configure({ label, intervalSeconds, directoryKey, workspaceSlug, workspaceName, updateWorkspaceName,
-    connection, expectedWorkspaceId, expectedConnectionRevision, switchConsent, safeguard, expectedSafeguardRatio } = {}) {
+  async configure({ label, intervalSeconds, directoryKey, workspaceSlug, workspaceName, workspaceScope,
+    scopeFolderId, createScopeFolder, updateWorkspaceName, connection, expectedWorkspaceId,
+    expectedConnectionRevision, switchConsent, safeguard, expectedSafeguardRatio } = {}) {
     await this.ensureNoFolderImport();
     if (directoryKey !== undefined && (typeof directoryKey !== 'string' || !/^selection:[a-f0-9-]{36}$/.test(directoryKey))) {
       throw new Error('目录选择已失效，请重新选择。');
+    }
+    if (workspaceScope !== undefined && !['full', 'folder'].includes(workspaceScope)) {
+      throw new Error('工作区同步范围无效，请选择全部书签或指定文件夹。');
     }
     let state = await this.load();
     const previousGuard = normalizeSafeguard(state.config.safeguard);
@@ -186,19 +190,44 @@ export class SyncEngine {
     const create = !expectedWorkspaceId && connection !== 'join' && !editingCurrent;
     const isNew = connection === 'new' || (connection === 'single' && !workspace);
     if (!isNew) workspace = await exchange.workspace({
-      create, name: workspaceName, expectedId: expectedWorkspaceId || workspace?.id || (editingCurrent && state.config.workspace.id),
+      create, name: workspaceName, scope: workspaceScope,
+      expectedId: expectedWorkspaceId || workspace?.id || (editingCurrent && state.config.workspace.id),
     });
+    const targetScope = (isNew ? workspaceScope : workspace?.scope) === 'folder' ? 'folder' : 'full';
+    const excludedNativeIds = state.config.excludedNativeIds || [];
+    if (!isNew) verifySingleScope(connection, workspaceScope, targetScope);
+    const resolvedScopeFolderId = targetScope === 'folder'
+      ? (createScopeFolder && !scopeFolderId ? null
+        : (scopeFolderId !== undefined ? (scopeFolderId || null) : (editingCurrent ? (state.config.scopeFolderId || null) : null)))
+      : null;
+    if (targetScope === 'folder' && !resolvedScopeFolderId && !createScopeFolder) {
+      throw Object.assign(new Error('该工作区仅同步指定文件夹，请先选择或新建一个本地同步文件夹。'), { code: 'scope-folder-required' });
+    }
+    if (targetScope === 'folder' && resolvedScopeFolderId) {
+      // Verify the selected folder exists and is writable before any workspace switch.
+      await this.bookmarks.read({}, undefined, { scope: 'folder', scopeFolderId: resolvedScopeFolderId, excludedNativeIds });
+    }
+    const newScopeSnapshot = targetScope === 'folder' && !resolvedScopeFolderId && createScopeFolder
+      ? emptyScopeSnapshot(workspace?.name || workspaceName, excludedNativeIds) : null;
     let workspaceRead = isNew ? null : await readWorkspace(exchange, workspace.id);
     const sources = workspaceRead?.merged || [];
+    const targetScopeChanged = (state.config.workspace?.scope || 'full') !== targetScope ||
+      (targetScope === 'folder' && (createScopeFolder || state.config.scopeFolderId !== resolvedScopeFolderId));
     let switchSnapshot;
-    if (state.config.workspace && (isNew || state.config.workspace.id !== workspace.id)) {
+    if (state.config.workspace && (isNew || state.config.workspace.id !== workspace.id || targetScopeChanged)) {
       const incoming = this.withEditActor(freshState());
-      switchSnapshot = await this.bookmarks.read(state.bindings, state.pendingApply?.id, { stagedBindingsOnly: true });
+      Object.assign(incoming.config, exclusionsForWorkspace(state.config, workspace?.id));
+      switchSnapshot = targetScope === 'folder'
+        ? (resolvedScopeFolderId
+          ? await this.bookmarks.read({}, undefined, { scope: 'folder', scopeFolderId: resolvedScopeFolderId, excludedNativeIds })
+          : newScopeSnapshot)
+        : await this.bookmarks.read(state.bindings, state.pendingApply?.id, { stagedBindingsOnly: true, excludedNativeIds });
       for (const source of sources) mergeDocument(incoming, source.decoded);
       const remote = materialize(incoming);
       await captureLocal(incoming, switchSnapshot);
       const target = materialize(incoming);
       const key = await digest([connectionRevision, state.config.workspace.id, workspace?.id || null, workspace?.name || '', connection || null,
+        targetScope, resolvedScopeFolderId || (createScopeFolder ? 'create' : null), excludedNativeIds,
         connection === 'new' ? workspaceName : resolvedSlug, switchSnapshot.roots,
         sources.map(source => [source.name, source.archiveKey, source.document])]);
       if (key !== switchConsent) {
@@ -211,15 +240,20 @@ export class SyncEngine {
       }
     }
     if (isNew) {
-      workspace = await exchange.workspace({ create: true, name: workspaceName });
+      workspace = await exchange.workspace({ create: true, name: workspaceName, scope: targetScope });
+      verifySingleScope(connection, targetScope, workspace.scope === 'folder' ? 'folder' : 'full');
       workspaceRead = await readWorkspace(exchange, workspace.id);
       if (connection === 'single' && state.config.workspace && workspaceRead.merged.length) {
-        return this.configure({ label, intervalSeconds, directoryKey, workspaceSlug, workspaceName, connection,
-          expectedWorkspaceId, expectedConnectionRevision, switchConsent, safeguard, expectedSafeguardRatio });
+        return this.configure({ label, intervalSeconds, directoryKey, workspaceSlug, workspaceName, workspaceScope: targetScope,
+          scopeFolderId: resolvedScopeFolderId, createScopeFolder, connection, expectedWorkspaceId, expectedConnectionRevision,
+          switchConsent, safeguard, expectedSafeguardRatio });
       }
     }
+    const finalScope = workspace.scope === 'folder' ? 'folder' : 'full';
+    const scopeChanged = (state.config.workspace?.scope || 'full') !== finalScope ||
+      (finalScope === 'folder' && state.config.scopeFolderId !== resolvedScopeFolderId);
     let keepEnabled = state.config.workspace?.id === workspace.id &&
-      (state.config.workspaceSlug || null) === resolvedSlug && state.config.enabled;
+      (state.config.workspaceSlug || null) === resolvedSlug && !scopeChanged && state.config.enabled;
     if (keepEnabled && directoryKey) {
       const oldHandle = await this.store.get('directory');
       keepEnabled = false;
@@ -232,15 +266,19 @@ export class SyncEngine {
         }
       }
     }
-    const workspaceChanged = state.config.workspace?.id !== workspace.id || (state.config.workspaceSlug || null) !== resolvedSlug;
-    const switchedWorkspace = state.config.workspace && state.config.workspace.id !== workspace.id;
+    const workspaceChanged = state.config.workspace?.id !== workspace.id || (state.config.workspaceSlug || null) !== resolvedSlug || scopeChanged;
+    const switchedWorkspace = state.config.workspace && (state.config.workspace.id !== workspace.id || scopeChanged);
     const resetState = switchedWorkspace || (!state.config.workspace && state.observed);
     if (resetState) {
+      const exclusions = exclusionsForWorkspace(state.config, workspace.id);
       // Standalone imports may have captured the tree before it had workspace identities.
       state = this.withEditActor(freshState(switchedWorkspace ? undefined : state.actor));
+      Object.assign(state.config, exclusions);
       // Keep the native staging folders recognizable after clearing the old apply journal.
-      for (const root of switchSnapshot?.roots || []) {
-        if (root.staged) state.bindings[root.id] = root.root;
+      if (finalScope === 'full') {
+        for (const root of switchSnapshot?.roots || []) {
+          if (root.staged) state.bindings[root.id] = root.root;
+        }
       }
     }
     const nextGuard = safeguard === undefined ? previousGuard : normalizeSafeguard(safeguard);
@@ -251,6 +289,7 @@ export class SyncEngine {
     }
     state.config = {
       ...state.config, enabled: keepEnabled, workspace, workspaceSlug: resolvedSlug,
+      scopeFolderId: finalScope === 'folder' ? resolvedScopeFolderId : null,
       connectionRevision: directoryKey || workspaceChanged || !connectionRevision ? crypto.randomUUID() : connectionRevision,
       label: (label || await this.label).slice(0, 80),
       intervalSeconds: [30, 60, 120, 300].includes(intervalSeconds) ? intervalSeconds : 30,
@@ -259,19 +298,29 @@ export class SyncEngine {
     };
     if (workspaceChanged || directoryKey) {
       const candidate = this.withEditActor(structuredClone(state));
-      const before = switchedWorkspace ? switchSnapshot : await this.bookmarks.read(candidate.bindings, candidate.pendingApply?.id);
+      const before = newScopeSnapshot || (switchedWorkspace ? switchSnapshot
+        : await this.bookmarks.read(candidate.bindings, candidate.pendingApply?.id, bookmarkReadOptions(candidate)));
       if (candidate.observed) await captureLocal(candidate, before);
       await this.mergeWorkspace(candidate, before, workspaceRead);
+      const remote = candidate.config.excludedRecordIds?.length ? workspaceTree(workspaceRead.merged) : null;
       validatePublication(candidate, preparePublication(candidate, workspaceRead.snapshots, workspaceRead.covered,
-        workspaceRead.damagedPredecessors));
+        workspaceRead.damagedPredecessors), remote);
     }
     if (!isNew && updateWorkspaceName) {
       state.config.workspace = await exchange.workspace({ name: workspaceName, updateName: true, expectedId: workspace.id });
     }
     // Commit the selected handle and its matching workspace together. A failed
     // selection must not replace the directory used by an already running sync.
-    await this.store.setMany([['directory', handle], ['state', packState(state)]],
-      resetState ? { clearPrefix: REPLAY_PREFIX } : undefined);
+    const created = newScopeSnapshot && finalScope === 'folder'
+      ? await this.bookmarks.createScopeFolder(workspace.name || workspaceName) : null;
+    if (created) state.config.scopeFolderId = created.id;
+    try {
+      await this.store.setMany([['directory', handle], ['state', packState(state)]],
+        resetState ? { clearPrefix: REPLAY_PREFIX } : undefined);
+    } catch (error) {
+      if (created) await this.bookmarks.removeEmptyScopeFolder(created.id).catch(() => {});
+      throw error;
+    }
     return this.run({ preview: !keepEnabled, reason: '连接目录' });
   }
 
@@ -318,7 +367,8 @@ export class SyncEngine {
     await this.ensureNoFolderImport();
     const state = await this.load();
     const scoped = !state.config.enabled || Boolean(conflictKey);
-    const before = (scoped || state.observed) ? await this.bookmarks.read(state.bindings, state.pendingApply?.id) : null;
+    const before = (scoped || state.observed)
+      ? await this.bookmarks.read(state.bindings, state.pendingApply?.id, bookmarkReadOptions(state)) : null;
     if (before) await captureLocal(state, before);
     const restored = restoreRecord(state, id, conflictKey);
     if (scoped) {
@@ -343,7 +393,7 @@ export class SyncEngine {
     try {
       if (resume) {
         // A browser create can finish before its acknowledgement reaches the worker.
-        await captureLocal(state, await this.bookmarks.read(state.bindings, state.pendingApply.id));
+        await captureLocal(state, await this.bookmarks.read(state.bindings, state.pendingApply.id, bookmarkReadOptions(state)));
         await this.save(state);
       }
       await this.applyBookmarks(state, materialize(state));
@@ -407,13 +457,120 @@ export class SyncEngine {
   async exportBackup() {
     await this.ensureNoFolderImport();
     const state = await this.load();
-    const snapshot = await this.bookmarks.read(state.bindings, state.pendingApply?.id);
+    const readOpts = bookmarkReadOptions(state);
+    const snapshot = await this.bookmarks.read(state.bindings, state.pendingApply?.id, readOpts);
     // Leave first attachment to the merge-before-capture path in run().
     if (state.config.workspace && state.observed) {
       await captureLocal(state, snapshot);
       await this.save(state);
     }
-    return { schema: 1, createdAt: Date.now(), tree: snapshot.tree, ...snapshotMetadata(state, snapshot) };
+    const scopedOrExcluded = readOpts.scope === 'folder' || readOpts.excludedNativeIds.length > 0;
+    const tree = scopedOrExcluded ? writableBackupTree(snapshot, readOpts) : snapshot.tree;
+    return { schema: 1, createdAt: Date.now(), tree, ...snapshotMetadata(state, snapshot) };
+  }
+
+  async listLocalFolders() {
+    const state = await this.load();
+    return this.bookmarks.listFolders(state);
+  }
+
+  // Detach newly excluded subtrees locally without broadcasting deletions to peers.
+  async setExcludedFolders(nativeIds = []) {
+    await this.ensureNoFolderImport();
+    const state = await this.load();
+    if (state.pendingApply) throw new Error('当前有未完成的书签应用任务，请等待同步完成后再修改排除目录。');
+    if ((state.config.workspace?.scope || 'full') === 'folder') {
+      throw new Error('当前工作区处于“仅同步指定文件夹”模式，无需配置本地排除目录。');
+    }
+    if (!Array.isArray(nativeIds) || nativeIds.some(id => typeof id !== 'string' || !id)) {
+      throw new Error('排除目录列表无效。');
+    }
+    const unique = [...new Set(nativeIds)];
+    const snapshot = await this.bookmarks.read(state.bindings, undefined, { excludedNativeIds: unique });
+    if (state.observed) await captureLocal(state, snapshot);
+    else refreshExcludedFolders(state, snapshot, { deferIdentities: true });
+    await this.save(state);
+    return summary(state);
+  }
+
+  async previewOverwrite({ direction } = {}) {
+    const { state, key, target, remote } = await this.prepareOverwrite({ direction });
+    const plan = await this.bookmarks.plan(state, target);
+    const details = typeof this.bookmarks.describePlan === 'function'
+      ? await this.bookmarks.describePlan(state, target, 60)
+      : [];
+    return {
+      key, direction, plan, details,
+      workspacePlan: describeWorkspaceRestore(remote, target),
+    };
+  }
+
+  async prepareOverwrite({ direction }) {
+    if (!['push', 'pull'].includes(direction)) throw new Error('不支持的单向覆盖方向。');
+    await this.ensureNoFolderImport();
+    const state = await this.load();
+    if (!state.config.workspace) {
+      throw Object.assign(new Error('执行单向覆盖前请先连接共享目录。'), { code: 'backup-workspace-required' });
+    }
+    const readOpts = bookmarkReadOptions(state);
+    const before = await this.bookmarks.read(state.bindings, state.pendingApply?.id, readOpts);
+    const exchange = await this.openWorkspace(state);
+    const workspace = await readWorkspace(exchange, state.config.workspace.id);
+    if (direction === 'pull' && !workspace.merged.length) {
+      throw Object.assign(new Error('共享工作区暂无已发布书签，无法以工作区覆盖本端。'), { code: 'overwrite-empty-workspace' });
+    }
+    const key = await digest(['overwrite', direction, state.config.workspace.id, state.config.connectionRevision,
+      state.config.scopeFolderId || null, state.config.excludedNativeIds || [], before.roots,
+      packState({ vector: state.vector, records: state.records, pendingApply: state.pendingApply,
+        conflicts: state.conflicts, resolvedConflicts: state.resolvedConflicts, observed: state.observed,
+        bindings: state.bindings, nativeRoots: state.nativeRoots }),
+      workspace.merged.map(source => [source.name, source.archiveKey, source.document])]);
+    if (state.observed) await captureLocal(state, before);
+    await this.mergeWorkspace(state, before, workspace);
+    const remote = workspaceTree(workspace.merged);
+    const projected = direction === 'push'
+      ? projectLocalOverwrite(state, before, remote)
+      : { ...remote, unavailable: new Set(backupCoverage(state, before).unavailableIds) };
+    stageBackupRestore(state, projected, remote);
+    const protectedIds = projected.unavailable;
+    const target = materialize(sharedReplicaState(state, remote, protectedIds));
+    return { direction, state, key, before, exchange, workspace, remote, protectedIds, target };
+  }
+
+  async executeOverwrite({ direction, consentKey, recoveryOptions } = {}) {
+    const { state, before, exchange, workspace, key, remote, protectedIds, target } = await this.prepareOverwrite({ direction });
+    if (!consentKey || consentKey !== key) {
+      throw Object.assign(new Error('书签状态或工作区已变化，请重新预览后再确认覆盖。'), { code: 'overwrite-changed' });
+    }
+    const publication = preparePublication(state, workspace.snapshots, workspace.covered, workspace.damagedPredecessors);
+    const guard = normalizeSafeguard(state.config.safeguard);
+    let document = validatePublication(state, publication, remote, protectedIds);
+    const approved = guard.enabled ? await outgoingBatch(state, target, remote, guard) : null;
+    await this.backupBeforeApply(state, exchange, before);
+    state.status.peers = await summarizePeers(workspace.active, state.actor);
+    state.status.usesArchivedData = workspace.merged.some(source => source.archiveKey);
+    state.status.safeguard = null;
+    delete state.pendingSafeguard;
+    const plan = await this.bookmarks.plan(state, target);
+    const needsApply = plan.total > 0 || before.roots.some(root => root.staged);
+    if (needsApply) await this.checkpointApply(state);
+    else state.pendingApply = null;
+    try {
+      if (needsApply) {
+        await this.applyBookmarks(state, target);
+        document = validatePublication(state, publication, remote, protectedIds);
+        const outgoing = guard.enabled ? await outgoingBatch(state, materialize(document), remote, guard) : null;
+        if (outgoing && outgoing.fingerprint !== approved?.fingerprint) {
+          await this.saveSafeguard(state, [outgoing], null, true);
+          return summary(state, recoveryOptions);
+        }
+      }
+      await this.publishWorkspace(state, exchange, workspace, publication, document, true);
+      const reason = direction === 'push' ? '以本端覆盖工作区' : '以工作区覆盖本端';
+      return await this.finishSync(state, reason, recoveryOptions, true);
+    } catch (error) {
+      return this.saveSyncError(state, error, recoveryOptions, !state.pendingApply);
+    }
   }
 
   async previewBackupRestore({ name, backup, mode = 'replace' } = {}) {
@@ -447,7 +604,9 @@ export class SyncEngine {
         { code: 'backup-workspace-required' });
     }
     const payload = await this.readBackupSource({ name, backup });
-    const before = await this.bookmarks.read(state.bindings, state.pendingApply?.id);
+    const before = mode === 'replace'
+      ? await this.bookmarks.read(state.bindings, state.pendingApply?.id, bookmarkReadOptions(state))
+      : await this.bookmarks.read(state.bindings, state.pendingApply?.id);
     const exchange = mode === 'replace' ? await this.openWorkspace(state) : null;
     const workspace = exchange ? await readWorkspace(exchange, state.config.workspace.id) : null;
     const key = await digest(['backup-restore', mode, state.config.workspace?.id, state.config.connectionRevision,
@@ -461,13 +620,16 @@ export class SyncEngine {
     if (state.observed) await captureLocal(state, before);
     await this.mergeWorkspace(state, before, workspace);
     const remote = workspaceTree(workspace.merged);
-    stageBackupRestore(state, projectBackupTree(payload, state, before));
-    return { payload, state, key, before, exchange, workspace, remote, target: materialize(state) };
+    const projected = projectBackupTree(payload, state, before);
+    stageBackupRestore(state, projected, remote);
+    const protectedIds = projected.unavailable;
+    const target = materialize(sharedReplicaState(state, remote, protectedIds));
+    return { payload, state, key, before, exchange, workspace, remote, protectedIds, target };
   }
 
   // Validate the approved rollback before saving its apply checkpoint.
   async restoreBackup({ name, backup, mode = 'replace', consentKey, recoveryOptions } = {}) {
-    const { payload, state, before, exchange, workspace, key, remote, target, children } =
+    const { payload, state, before, exchange, workspace, key, remote, protectedIds, target, children } =
       await this.prepareBackupRestore({ name, backup, mode });
     if (!consentKey || consentKey !== key) {
       throw Object.assign(new Error('书签状态或工作区已变化，请重新预览后再确认恢复。'), { code: 'backup-changed' });
@@ -485,7 +647,7 @@ export class SyncEngine {
 
     const publication = preparePublication(state, workspace.snapshots, workspace.covered, workspace.damagedPredecessors);
     const guard = normalizeSafeguard(state.config.safeguard);
-    validatePublication(state, publication);
+    validatePublication(state, publication, remote, protectedIds);
     const approved = guard.enabled ? await outgoingBatch(state, target, remote, guard) : null;
     await this.backupBeforeApply(state, exchange, before);
     state.status.safeguard = null;
@@ -493,8 +655,8 @@ export class SyncEngine {
     await this.checkpointApply(state);
     try {
       await this.applyBookmarks(state, target);
-      const document = validatePublication(state, publication);
-      const outgoing = guard.enabled ? await outgoingBatch(state, materialize(state), remote, guard) : null;
+      const document = validatePublication(state, publication, remote, protectedIds);
+      const outgoing = guard.enabled ? await outgoingBatch(state, materialize(document), remote, guard) : null;
       if (outgoing && outgoing.fingerprint !== approved?.fingerprint) {
         await this.saveSafeguard(state, [outgoing], null, true);
         return summary(state, recoveryOptions);
@@ -540,7 +702,12 @@ export class SyncEngine {
 
   async finishFolderImport(state, task, recoveryOptions, snapshot) {
     if (state.observed || !state.config.workspace) {
-      await captureLocal(state, snapshot ?? await this.bookmarks.read(state.bindings, state.pendingApply?.id));
+      const readOpts = bookmarkReadOptions(state);
+      const useRaw = readOpts.scope === 'full' && !readOpts.excludedNativeIds.length;
+      const captured = (useRaw && snapshot)
+        ? snapshot
+        : await this.bookmarks.read(state.bindings, state.pendingApply?.id, readOpts);
+      await captureLocal(state, captured);
       if (state.status.phase === 'preview') state.status.previewCounts = countObserved(state.observed);
     }
     if (state.status.error && (state.status.error.code === 'folder-import' ||
@@ -575,7 +742,7 @@ export class SyncEngine {
       this.backupConnection = connection;
       this.backupChecks.clear();
     }
-    await exchange.backup(state.actor, writableBackupTree(snapshot), {
+    await exchange.backup(state.actor, writableBackupTree(snapshot, bookmarkReadOptions(state)), {
       ...snapshotMetadata(state, snapshot), validationCache: this.backupChecks,
     });
   }
@@ -600,7 +767,7 @@ export class SyncEngine {
           return { ...result, folderImportPending: true, folderImportId: importing.id };
         }
       }
-      const before = await this.bookmarks.read(committed.bindings, committed.pendingApply?.id);
+      const before = await this.bookmarks.read(committed.bindings, committed.pendingApply?.id, bookmarkReadOptions(committed));
       if (committed.observed) {
         await captureLocal(committed, before);
         await this.save(committed);
@@ -611,14 +778,23 @@ export class SyncEngine {
       const candidate = this.withEditActor(structuredClone(committed));
       await this.mergeWorkspace(candidate, before, workspace);
       const publication = preparePublication(candidate, snapshots, covered, damagedPredecessors);
+      let remote;
+      const shared = () => remote ||= workspaceTree(merged);
+      const publicDocument = (local, snapshot) => {
+        releaseRootOrderDrafts(local);
+        // Held observations are local recovery state while their native roots are absent.
+        const { unavailableIds } = backupCoverage(local, snapshot);
+        const protectedIds = unavailableIds.length || local.config.excludedRecordIds?.length;
+        return validatePublication(local, publication, protectedIds ? shared() : null, unavailableIds);
+      };
       let document;
-      try { document = validatePublication(candidate, publication); }
+      try { document = publicDocument(candidate, before); }
       catch (error) {
         // On a failed first merge, save only the actual local library.
         if (!committed.observed) await captureLocal(committed, before);
         throw error;
       }
-      const target = materialize(candidate);
+      const target = materialize(document);
       const plan = await this.bookmarks.plan(candidate, target);
       const planDetails = await this.bookmarks.describePlan?.(candidate, target) || [];
       Object.assign(committed.status, {
@@ -638,12 +814,11 @@ export class SyncEngine {
         return summary(committed, deletedPage);
       }
       const guard = normalizeSafeguard(committed.config.safeguard);
-      let remote;
       const checkOutgoing = (state, target) => {
         if (!guard.enabled || !merged.length) return null;
         const pending = state.pendingSafeguard?.batches.some(batch => batch.direction === 'outgoing');
         if (!pending && Object.values(state.records).filter(record => record.deleted?.value).length < guard.minCount) return null;
-        return outgoingBatch(state, target, remote ||= workspaceTree(merged), guard);
+        return outgoingBatch(state, target, shared(), guard);
       };
       const incoming = guard.enabled ? await incomingBatch(this.bookmarks, candidate, target, guard) : null;
       const outgoing = await checkOutgoing(candidate, target);
@@ -665,10 +840,10 @@ export class SyncEngine {
         await this.backupBeforeApply(candidate, exchange, before);
         await this.checkpointApply(candidate);
         state = candidate;
-        await this.applyBookmarks(state, target);
+        const after = await this.applyBookmarks(state, target);
         clearReplay = true;
-        document = validatePublication(state, publication);
-        const finalOutgoing = await checkOutgoing(state, materialize(state));
+        document = publicDocument(state, after);
+        const finalOutgoing = await checkOutgoing(state, materialize(document));
         if (finalOutgoing && finalOutgoing.fingerprint !== outgoing?.fingerprint) {
           await this.saveSafeguard(state, [finalOutgoing], null, true);
           return summary(state, deletedPage);
@@ -723,6 +898,7 @@ export class SyncEngine {
       if (conflict && appliedConflictVersion(state.observed, conflict)) dismissConflictModel(state, key);
     }
     state.pendingApply = null;
+    return after;
   }
 
   // Publish the verified document before removing any predecessor evidence.
@@ -738,8 +914,9 @@ export class SyncEngine {
       await this.save(state, clearReplay);
       await exchange.write(name, { ...document, publication });
       finishPublication(state);
-      await this.save(state);
     }
+    clearPublishedRootOrders(state);
+    if (shouldPublish) await this.save(state);
     let deferred = false;
     for (const old of damagedPredecessors) {
       if (!await tryRemovePublication(exchange, old)) deferred = true;
@@ -823,6 +1000,35 @@ export class SyncEngine {
   }
 }
 
+// Native privacy choices belong to the Profile. Logical identities are local
+// observations of one workspace and may only be reused when returning to it.
+function exclusionsForWorkspace(config, workspaceId) {
+  if (!config.excludedFolders?.length && !config.workspaceExclusions) return {};
+  const current = config.excludedFolders || [];
+  const workspaceExclusions = { ...config.workspaceExclusions };
+  if (config.workspace?.id && current.length) workspaceExclusions[config.workspace.id] = current;
+  const cached = new Map((workspaceExclusions[workspaceId] || []).map(entry => [entry.nativeId, entry]));
+  const excludedNativeIds = config.excludedNativeIds || [];
+  for (const { nativeId, title } of current) {
+    if (!cached.has(nativeId)) cached.set(nativeId, { nativeId, title });
+  }
+  delete workspaceExclusions[workspaceId];
+  return { workspaceExclusions, excludedNativeIds, excludedFolders: [...cached.values()] };
+}
+
+function verifySingleScope(connection, requested, actual) {
+  if (connection === 'single' && requested && requested !== actual) {
+    throw Object.assign(new Error('另一端已使用不同的同步范围创建工作区，请重新打开目录选择器。'),
+      { code: 'workspace-scope-changed' });
+  }
+}
+
+// An empty, not yet created native folder is enough for connection preflight.
+function emptyScopeSnapshot(name, excludedNativeIds) {
+  return { roots: [{ id: 'new-scope', root: 'root:toolbar', kind: 'folder', title: name || 'BookMarkSync 共享',
+    url: null, dateAdded: 0, syncing: false, children: [] }], ignored: 0, scope: 'folder', excludedNativeIds };
+}
+
 async function tryRemovePublication(exchange, name) {
   if (!exchange.removePublication) return false;
   try {
@@ -845,7 +1051,7 @@ function appliedConflictVersion(observed, { id, field, loser }) {
 function workspaceTree(sources) {
   const state = freshState();
   for (const source of sources) mergeDocument(state, source.decoded);
-  return { ...materialize(state), records: state.records };
+  return { ...materialize(state), records: state.records, conflicts: state.conflicts, resolvedConflicts: state.resolvedConflicts };
 }
 
 function countObserved(observed) {
@@ -899,50 +1105,173 @@ async function buildSafeguard(state, batches) {
     batches: counts, fingerprint, token, at: previous?.token === token ? previous.at : Date.now() };
 }
 
-function validatePublication(state, publication) {
-  const document = makeDocument(state, { compact: true });
+// Keep local private edits in the Profile. The wire view uses the verified
+// workspace versions, including tombstones and prior conflict resolutions.
+function sharedReplicaState(state, remote, unavailable = []) {
+  const protectedIds = protectedRecordIds(state, unavailable);
+  if (!remote || !protectedIds.size) return state;
+  const records = { ...state.records };
+  for (const id of protectedIds) {
+    if (Object.hasOwn(remote.records, id)) records[id] = remote.records[id];
+    else delete records[id];
+  }
+  const conflicts = [...state.conflicts.filter(item => !protectedIds.has(item.id)),
+    ...remote.conflicts.filter(item => protectedIds.has(item.id))].slice(0, 200);
+  const isProtectedKey = key => protectedIds.has(key.split(':', 1)[0]);
+  const resolvedConflicts = [...new Set([...(state.resolvedConflicts || []).filter(key => !isProtectedKey(key)),
+    ...remote.resolvedConflicts.filter(isProtectedKey)])].sort();
+  return { ...state, records, conflicts, resolvedConflicts };
+}
+
+function protectedRecordIds(state, unavailable) {
+  return new Set([...unavailable, ...(state.config.excludedRecordIds || [])]);
+}
+
+// A returning root resumes its own pending order against the merged siblings.
+function releaseRootOrderDrafts(state) {
+  for (const [nativeId, { role, children, held }] of Object.entries(state.rootOrderDrafts || {})) {
+    if (!held || !state.observed[role]?.nativeIds.includes(nativeId)) continue;
+    const visible = children.filter(id => state.observed[id]?.rootNativeId === nativeId &&
+      state.records[id]?.parent.value === role && !state.records[id].deleted.value);
+    const order = mergeChildOrder(state.records[role].children.value, visible, true);
+    changeFields(state, role, { children: order });
+  }
+}
+
+function clearPublishedRootOrders(state) {
+  if (!state.rootOrderDrafts) return;
+  for (const [nativeId, { role }] of Object.entries(state.rootOrderDrafts)) {
+    if (state.observed[role]?.nativeIds.includes(nativeId)) delete state.rootOrderDrafts[nativeId];
+  }
+}
+
+// Order is stored on the parent. Start from the shared slots for protected
+// children and apply only the order of children outside that boundary.
+function projectProtectedOrders(state, remote, protectedIds) {
+  if (!protectedIds.size) return;
+  for (const [id, record] of Object.entries(state.records)) {
+    if (protectedIds.has(id) || !record.children) continue;
+    const current = record.children.value;
+    const shared = remote.records[id]?.children;
+    const baseline = shared?.value || [];
+    if (!current.some(child => protectedIds.has(child)) && !baseline.some(child => protectedIds.has(child))) continue;
+
+    const visible = current.filter(child => !protectedIds.has(child));
+    const visibleIds = new Set(visible);
+    const order = mergeChildOrder(baseline.filter(child => visibleIds.has(child) ||
+      (protectedIds.has(child) && Object.hasOwn(remote.records, child))), visible, true);
+    if (shared && sameOrder(order, baseline)) record.children = shared;
+    else changeFields(state, id, { children: order }, Date.now(), { replaceOrderVersions: true });
+  }
+}
+
+function validatePublication(state, publication, remote, unavailable = []) {
+  if (remote) projectProtectedOrders(state, remote, protectedRecordIds(state, unavailable));
+  const document = makeDocument(sharedReplicaState(state, remote, unavailable), { compact: true });
   validateDocument({ ...document, publication }, state.config.workspace.id);
   return document;
 }
 
 // Advance causal versions only for changes required by this backup snapshot.
-function stageBackupRestore(state, projected) {
+function stageBackupRestore(state, projected, remote) {
   const now = Date.now();
-  for (const [id, node] of Object.entries(projected.nodes)) {
+  const unavailable = projected.unavailable;
+  let { nodes, children } = projected;
+  for (const id of unavailable) {
+    for (const child of children[id] || []) unavailable.add(child);
+    for (const child of remote.children[id] || []) unavailable.add(child);
+  }
+  if (unavailable.size) {
+    // Reinsert these items at their shared positions, including descendants
+    // absent from the input. The copy also keeps the raw workspace tree immutable.
+    nodes = Object.fromEntries(Object.entries(nodes).filter(([id]) => !unavailable.has(id)));
+    children = Object.fromEntries(Object.entries(children).filter(([id]) => !unavailable.has(id))
+      .map(([id, order]) => [id, order.filter(child => !unavailable.has(child))]));
+    retainUncoveredBookmarks(nodes, children, remote, unavailable);
+  }
+  for (const [id, node] of Object.entries(nodes)) {
+    if (unavailable.has(id)) continue;
     const fields = { title: node.title, url: node.url, parent: node.parent, deleted: false };
     if (!Object.hasOwn(state.records, id)) {
       fields.kind = node.kind;
-      fields.children = projected.children[id] || [];
-    } else if (node.kind === 'folder') fields.children = projected.children[id];
+      fields.children = children[id] || [];
+    } else if (node.kind === 'folder') fields.children = children[id];
     changeFields(state, id, fields, now);
   }
   for (const [id, record] of Object.entries(state.records)) {
-    if (!ROOTS.includes(id) && !Object.hasOwn(projected.nodes, id) && !record.deleted.value) {
+    if (!ROOTS.includes(id) && !unavailable.has(id) && !Object.hasOwn(nodes, id) && !record.deleted.value) {
       changeFields(state, id, { deleted: true }, now);
     }
   }
-  for (const role of ROOTS) changeFields(state, role, { children: projected.children[role] || [] }, now);
+  for (const role of ROOTS) changeFields(state, role, { children: children[role] || [] }, now);
+}
+
+function projectLocalOverwrite(state, snapshot, remote) {
+  const nodes = {};
+  const children = Object.fromEntries(ROOTS.map(role => [role, []]));
+  for (const [id, node] of Object.entries(state.observed || {})) {
+    if (ROOTS.includes(id)) {
+      children[id] = [...(node.children || [])];
+      continue;
+    }
+    nodes[id] = { id, kind: node.kind, title: node.title, url: node.url, parent: node.parent, deleted: false };
+    children[id] = [...(node.children || [])];
+  }
+  const currentCoverage = backupCoverage(state, snapshot);
+  const unavailable = new Set(currentCoverage.unavailableIds);
+  for (const role of currentCoverage.incompleteRoles) {
+    const ids = new Set(remote.children[role]);
+    for (const id of ids) {
+      if (!Object.hasOwn(nodes, id)) unavailable.add(id);
+      else for (const child of remote.children[id]) ids.add(child);
+    }
+  }
+  return { nodes, children, unavailable };
 }
 
 function describeWorkspaceRestore(remote, target) {
   const plan = { creates: 0, updates: 0, moves: 0, removes: 0, reorders: 0 };
   const removed = [];
+  const details = [];
+  const push = entry => { if (details.length < 60) details.push(entry); };
+  const parentTitle = (records, parent) => resolveFolderPath(records, parent);
   for (const [id, node] of Object.entries(target.nodes)) {
-    if (!Object.hasOwn(remote.nodes, id)) { plan.creates++; continue; }
+    if (!Object.hasOwn(remote.nodes, id)) {
+      plan.creates++;
+      push({ op: 'create', direction: 'outgoing', kind: node.kind, title: node.title || '未命名',
+        parentTitle: Object.hasOwn(ROOT_NAMES, node.parent) ? ROOT_NAMES[node.parent]
+          : (Object.hasOwn(target.nodes, node.parent) ? target.nodes[node.parent].title : '其他收藏夹') });
+      continue;
+    }
     const previous = remote.nodes[id];
-    if (node.title !== previous.title || node.url !== previous.url) plan.updates++;
-    if (node.parent !== previous.parent) plan.moves++;
+    if (node.title !== previous.title || node.url !== previous.url) {
+      plan.updates++;
+      push({ op: 'update', direction: 'outgoing', kind: node.kind, title: node.title || '未命名',
+        parentTitle: parentTitle(remote.records, node.parent) });
+    }
+    if (node.parent !== previous.parent) {
+      plan.moves++;
+      push({ op: 'move', direction: 'outgoing', kind: node.kind, title: node.title || '未命名',
+        parentTitle: Object.hasOwn(ROOT_NAMES, node.parent) ? ROOT_NAMES[node.parent]
+          : (Object.hasOwn(target.nodes, node.parent) ? target.nodes[node.parent].title : '其他收藏夹') });
+    }
   }
   for (const [id, node] of Object.entries(remote.nodes)) {
     if (Object.hasOwn(target.nodes, id)) continue;
     plan.removes++;
-    if (removed.length < 60) removed.push({ op: 'remove', kind: node.kind, title: node.title || '未命名',
-      parentTitle: resolveFolderPath(remote.records, node.parent) });
+    const entry = { op: 'remove', kind: node.kind, title: node.title || '未命名',
+      parentTitle: parentTitle(remote.records, node.parent) };
+    if (removed.length < 60) removed.push(entry);
+    push({ ...entry, direction: 'outgoing' });
   }
   for (const [id, ids] of Object.entries(target.children)) {
-    if (Object.hasOwn(remote.children, id) && !sameRelativeOrder(remote.children[id], ids)) plan.reorders++;
+    if (Object.hasOwn(remote.children, id) && !sameRelativeOrder(remote.children[id], ids)) {
+      plan.reorders++;
+      push({ op: 'reorder', direction: 'outgoing', kind: 'folder',
+        title: Object.hasOwn(ROOT_NAMES, id) ? ROOT_NAMES[id] : (target.nodes[id]?.title || '未命名'), parentTitle: '' });
+    }
   }
-  return { ...plan, total: Object.values(plan).reduce((sum, amount) => sum + amount, 0), removed };
+  return { ...plan, total: Object.values(plan).reduce((sum, amount) => sum + amount, 0), removed, details };
 }
 
 // Replay only native acknowledgements that were written after the baseline.
@@ -1182,9 +1511,14 @@ function summary(state, options = 0) {
   const deletedPage = Number.isSafeInteger(requestedPage) ? Math.max(0, Math.min(requestedPage, deletedPages - 1)) : 0;
   const start = deletedPage * DELETED_PAGE_SIZE;
   const counts = ['preview', 'safeguard'].includes(state.status.phase) ? state.status.previewCounts : null;
+  const config = { ...state.config, safeguard: normalizeSafeguard(state.config.safeguard) };
+  delete config.workspaceExclusions;
+  if (config.excludedFolders) {
+    config.excludedFolders = config.excludedFolders.map(({ nativeId, recordId, title }) => ({ nativeId, recordId, title }));
+  }
   return {
     actor: state.actor,
-    config: { ...state.config, safeguard: normalizeSafeguard(state.config.safeguard) },
+    config,
     status: state.status, bookmarks: counts?.bookmarks ?? bookmarks, folders: counts?.folders ?? folders,
     deleted: deleted.slice(start, start + DELETED_PAGE_SIZE).map(({ id, record, time }) => ({ id, ...values(record), at: time })),
     deletedCount: deleted.length, totalDeletedCount: allDeleted.length, deletedPage, deletedPages,
