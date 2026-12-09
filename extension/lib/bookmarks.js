@@ -1,13 +1,17 @@
-import { ROOTS, changeFields } from './model.js';
-import { childrenInFolder, sameOrder, sameRelativeOrder } from './sibling-order.js';
+import { ROOTS, changeFields, materialize } from './model.js';
+import { knownPhysicalRoots } from './capture.js';
+import { childrenInFolder, mergeChildOrder, sameOrder, sameRelativeOrder } from './sibling-order.js';
 
 const ROOT_NAMES = { 'root:toolbar': '收藏栏', 'root:other': '其他收藏夹', 'root:mobile': '移动设备书签' };
+const ROOT_TYPES = { 'root:toolbar': 'bookmarks-bar', 'root:other': 'other', 'root:mobile': 'mobile' };
+const VIRTUAL_ROOT_STAGE = /^BookMarkSync · ([a-f0-9-]{36}) · (root:(?:toolbar|other|mobile))$/;
 
 // Project the shared tree onto writable native folders and apply it in small steps.
 export class BrowserBookmarks {
   constructor(api) { this.api = api; }
 
-  async read(bindings = {}) {
+  // A workspace switch recognizes temporary virtual roots from the old checkpoint.
+  async read(bindings = {}, applyId, { stagedBindingsOnly = false } = {}) {
     const tree = await this.api.getTree();
     const roots = [];
     let ignored = 0;
@@ -16,10 +20,18 @@ export class BrowserBookmarks {
         ignored++;
         return null;
       }
-      const virtualRoot = ROOTS.includes(bindings[node.id]) ? bindings[node.id] : null;
+      const staged = !root && node.url === undefined ? VIRTUAL_ROOT_STAGE.exec(node.title) : null;
+      const boundRole = bindings[node.id];
+      let virtualRoot = ROOTS.includes(boundRole) && (!stagedBindingsOnly || staged?.[2] === boundRole)
+        ? boundRole : null;
+      if (!virtualRoot && staged && staged[1] === applyId) virtualRoot = staged[2];
       if (virtualRoot && !root) {
         const virtual = convert(node, virtualRoot);
         virtual.virtual = true;
+        if (staged?.[2] === virtualRoot) {
+          virtual.staged = true;
+          virtual.title = ROOT_NAMES[virtualRoot];
+        }
         roots.push(virtual);
         return null;
       }
@@ -65,6 +77,14 @@ export class BrowserBookmarks {
     return { creates, updates, moves, removes, reorders, total: creates + updates + moves + removes + reorders };
   }
 
+  // Count only entries whose native root is currently available for removal.
+  removalScope(state, target) {
+    const current = state.observed || {};
+    const roots = new Set(ROOTS.flatMap(role => current[role]?.nativeIds || []));
+    const eligible = Object.keys(current).filter(id => !ROOTS.includes(id) && roots.has(current[id].rootNativeId));
+    return { baseline: eligible.length, ids: eligible.filter(id => !Object.hasOwn(target.nodes, id)) };
+  }
+
   // Produce a bounded, human-readable list of planned changes for preview UI.
   async describePlan(state, target, limit = 60) {
     const current = state.observed || {};
@@ -108,9 +128,20 @@ export class BrowserBookmarks {
 
   // Apply merged changes and checkpoint browser operations needed for recovery.
   async apply(state, target, { saveProgress, saveLateEdits, saveReorders }) {
-    const snapshot = await this.read(state.bindings);
+    const applyId = state.pendingApply.id;
+    const snapshot = await this.read(state.bindings, applyId);
+    const api = this.api;
+    async function finalizeVirtualRoot(nativeId, role) {
+      // Once the staging title disappears, the durable binding identifies the root.
+      if (state.bindings[nativeId] !== role) {
+        state.bindings[nativeId] = role;
+        await saveProgress({ type: 'bind', id: role, nativeId });
+      }
+      await api.update(nativeId, { title: ROOT_NAMES[role] });
+    }
     const rootMap = new Map();
     for (const root of snapshot.roots) {
+      if (root.staged) await finalizeVirtualRoot(root.id, root.root);
       const entries = rootMap.get(root.root) || [];
       entries.push(root);
       rootMap.set(root.root, entries);
@@ -130,12 +161,21 @@ export class BrowserBookmarks {
     // Defer it and its target subtree; the final capture records the deletion.
     const missing = Object.keys(state.observed || {}).filter(id => !ROOTS.includes(id) && !native.has(id));
     const unavailable = unavailableNodes(state, target, availableRoots, missing);
+    const restoring = state.pendingApply?.restoreIds ? new Set(state.pendingApply.restoreIds) : null;
+    const required = new Set();
+    for (const id of restoring || []) {
+      let current = id;
+      while (Object.hasOwn(target.nodes, current) && !required.has(current) &&
+        (restoring.has(current) || !native.has(current))) {
+        required.add(current);
+        current = target.nodes[current].parent;
+      }
+    }
     for (const role of ROOTS) {
-      if (rootMap.has(role) || !target.children[role]?.some(id => !unavailable.has(id))) continue;
-      const folder = await this.api.create({ parentId: fallback.id, title: ROOT_NAMES[role] });
-      state.bindings[folder.id] = role;
-      rootMap.set(role, [{ ...folder, root: role, children: [], syncing: fallback.syncing }]);
-      await saveProgress({ type: 'bind', id: role, nativeId: folder.id });
+      if (rootMap.has(role) || !target.children[role]?.some(id => !unavailable.has(id) && (!restoring || required.has(id)))) continue;
+      const folder = await api.create({ parentId: fallback.id, title: `BookMarkSync · ${applyId} · ${role}` });
+      await finalizeVirtualRoot(folder.id, role);
+      rootMap.set(role, [{ ...folder, title: ROOT_NAMES[role], root: role, children: [], syncing: fallback.syncing }]);
     }
     function parentNative(parent, existing) {
       if (!ROOTS.includes(parent)) return native.get(parent);
@@ -144,10 +184,9 @@ export class BrowserBookmarks {
       if (existing && options.some(root => root.id === existing)) return existing;
       return (options.find(root => root.syncing) || options[0]).id;
     }
-    const api = this.api;
     const ensured = new Set();
     async function ensureNode(id) {
-      if (!Object.hasOwn(target.nodes, id) || unavailable.has(id) || ensured.has(id)) return;
+      if (!Object.hasOwn(target.nodes, id) || unavailable.has(id) || ensured.has(id) || (restoring && !required.has(id))) return;
       const node = target.nodes[id];
       // Final parents are positioned first, even when they already exist. This
       // permits ancestor swaps without intermediate moves that a crash could
@@ -190,10 +229,10 @@ export class BrowserBookmarks {
       }
       ensured.add(id);
     }
-    for (const id of Object.keys(target.nodes)) await ensureNode(id);
+    for (const id of restoring || Object.keys(target.nodes)) await ensureNode(id);
     // Move surviving children out before deleting a parent. Never removeTree:
     // a cloud/user insertion during this pass must not be deleted as collateral.
-    const stale = [...native.keys()].filter(id => !Object.hasOwn(target.nodes, id));
+    const stale = [...native.keys()].filter(id => (!restoring || restoring.has(id)) && !Object.hasOwn(target.nodes, id));
     async function preserveLateEdits(id, actual) {
       const old = Object.hasOwn(state.observed, id) ? state.observed[id] : undefined;
       if (!old) return;
@@ -216,10 +255,17 @@ export class BrowserBookmarks {
       await saveProgress({ type: 'remove', nativeId });
     }
     let remaining = stale.filter(id => native.has(id));
+    const scopedDestination = restoring && (snapshot.roots.find(root => !root.virtual && root.root === 'root:other') ||
+      snapshot.roots.find(root => !root.virtual));
     while (remaining.length) {
       let removed = false;
       for (const id of remaining) {
-        const children = await this.api.getChildren(native.get(id));
+        let children = await this.api.getChildren(native.get(id));
+        if (scopedDestination && children.length) {
+          // Removing one folder preserves the children that were not selected for deletion.
+          for (const child of children) await api.move(child.id, { parentId: scopedDestination.id });
+          children = await api.getChildren(native.get(id));
+        }
         if (children.length) continue;
         const [actual] = await this.api.get(native.get(id));
         await preserveLateEdits(id, actual);
@@ -233,6 +279,8 @@ export class BrowserBookmarks {
       remaining = remaining.filter(id => native.has(id));
       if (!removed) break;
     }
+    // A scoped recovery applies only the selected records. Normal sync owns shared ordering.
+    if (restoring) return this.read(state.bindings, applyId);
     for (const [parent, ids] of Object.entries(target.children)) {
       const parents = ROOTS.includes(parent) ? (rootMap.get(parent) || []).map(root => root.id) : [native.get(parent)].filter(Boolean);
       for (const parentId of parents) {
@@ -247,7 +295,274 @@ export class BrowserBookmarks {
         await reorderChildren(this.api, state, parentId, children, desired, saveReorders);
       }
     }
-    return this.read(state.bindings);
+    return this.read(state.bindings, applyId);
+  }
+
+  // Continue the same isolated folder. Its existing children are the durable
+  // progress, including creates that completed before the worker stopped.
+  async importTreeToFolder(task, saveContainer) {
+    const stagingTitle = 'BookMarkSync · ' + task.id;
+    let container;
+    if (task.containerId) {
+      [container] = await this.api.get(task.containerId);
+    } else {
+      const children = await this.api.getChildren(task.parentId);
+      container = children.find(node => node.url === undefined && node.title === stagingTitle) ||
+        await this.api.create({ parentId: task.parentId, title: stagingTitle });
+      await saveContainer(container.id);
+    }
+    const finishedTitle = container.title === task.title;
+    if ((!finishedTitle && container.title !== stagingTitle) || container.url !== undefined) throw folderImportChanged();
+
+    const addChildren = async (nodes, parentId) => {
+      const existing = await this.api.getChildren(parentId);
+      if (existing.length > nodes.length || (finishedTitle && existing.length !== nodes.length)) throw folderImportChanged();
+      for (const [index, node] of nodes.entries()) {
+        let actual = existing[index];
+        if (actual) {
+          if (actual.title !== node.title || !sameBookmarkUrl(actual.url, node.url)) {
+            throw folderImportChanged();
+          }
+        } else {
+          actual = await this.api.create({ parentId, title: node.title,
+            ...(node.url === undefined ? {} : { url: node.url }) });
+        }
+        if (node.children) await addChildren(node.children, actual.id);
+      }
+    };
+    await addChildren(task.children, container.id);
+    if (!finishedTitle) await this.api.update(container.id, { title: task.title });
+  }
+}
+
+export function sameBookmarkUrl(left, right) {
+  return left === right || (left !== undefined && right !== undefined &&
+    URL.canParse(left) && URL.canParse(right) && new URL(left).href === new URL(right).href);
+}
+
+function folderImportChanged() {
+  return new Error('未完成的恢复目录已变化。请核对书签，或放弃本次导入。');
+}
+
+// Verify the final native tree before the same snapshot can be captured.
+export function verifyFolderImport(snapshot, task) {
+  const parent = snapshot.tree[0].children.find(node => node.id === task.parentId && !isManaged(node));
+  const container = parent?.children?.find(node => node.id === task.containerId);
+  const matches = (actual, expected) => {
+    if (!actual || isManaged(actual) || actual.title !== expected.title ||
+      !sameBookmarkUrl(actual.url, expected.url)) return false;
+    if (!expected.children) return !actual.children?.length;
+    return actual.children?.length === expected.children.length &&
+      expected.children.every((child, index) => matches(actual.children[index], child));
+  };
+  if (!matches(container, { title: task.title, children: task.children })) throw folderImportChanged();
+}
+
+// Use the same normalized folder plan for the preview and resumable import.
+export function folderImportPlan(tree) {
+  const childrenFor = nodes => nodes.filter(node => !isManaged(node)).map(node => {
+    if (node.url === undefined || node.url === null) {
+      return { title: node.title || '未命名文件夹', children: childrenFor(node.children || []) };
+    }
+    return { title: node.title || '', url: node.url };
+  });
+  return (tree[0]?.children || []).flatMap((root, index) => {
+    if (isManaged(root)) return [];
+    const children = childrenFor(root.children || []);
+    if (!children.length) return [];
+    const label = ROOT_NAMES[rootRole(root, index)] || root.title || '目录 ' + (index + 1);
+    return [{ title: label, children }];
+  });
+}
+
+export function backupRootMappings(snapshot) {
+  return snapshot.roots.filter(root => root.virtual).map(root => ({ id: root.id, role: root.root }));
+}
+
+// Keep the native backup layout while excluding branches the extension cannot restore.
+export function writableBackupTree({ tree, roots }) {
+  const physicalRoots = new Map(roots.filter(root => !root.virtual).map(root => [root.id, root.root]));
+  const stagedTitles = new Map(roots.filter(root => root.staged).map(root => [root.id, root.title]));
+  const children = tree[0].children.filter(node => physicalRoots.has(node.id));
+  if (!children.length) throw new Error('没有可写的收藏夹根目录。');
+  function copyWritable(node) {
+    if (isManaged(node)) return null;
+    if (!node.children) return node;
+    return { ...node, title: stagedTitles.get(node.id) ?? node.title, children: node.children.map(copyWritable).filter(Boolean) };
+  }
+  return [{ ...tree[0], children: children.map(node => ({
+    ...copyWritable(node),
+    // Older browsers may identify a role by position. Preserve it after filtering roots.
+    folderType: node.folderType || ROOT_TYPES[physicalRoots.get(node.id)],
+  })) }];
+}
+
+// Store record identities for visible items whose native bindings still agree.
+export function backupRecordIds(state, snapshot) {
+  const ids = [];
+  const visit = node => {
+    const id = Object.hasOwn(state.bindings, node.id) && state.bindings[node.id];
+    const current = id && Object.hasOwn(state.observed || {}, id) && state.observed[id];
+    if (!node.root && current && current.nativeId === node.id && current.kind === node.kind &&
+      current.dateAdded === node.dateAdded) ids.push([node.id, id]);
+    node.children.forEach(visit);
+  };
+  snapshot.roots.forEach(visit);
+  return ids;
+}
+
+// Match captureLocal's treatment of absent account roots and deleted virtual roots.
+export function backupCoverage(state, snapshot) {
+  const visible = new Set(snapshot.roots.map(root => root.id));
+  const virtual = new Set(ROOTS.flatMap(role => state.observed?.[role]?.virtualNativeIds || []));
+  const unavailableIds = Object.entries(state.observed || {}).flatMap(([id, node]) =>
+    !ROOTS.includes(id) && !visible.has(node.rootNativeId) && !virtual.has(node.rootNativeId) ? [id] : []);
+  const inventory = knownPhysicalRoots(state);
+  const incompleteRoles = ROOTS.filter(role => inventory[role].some(id => !visible.has(id)));
+  for (const id of unavailableIds) {
+    const { parent } = state.observed[id];
+    if (ROOTS.includes(parent) && !incompleteRoles.includes(parent)) incompleteRoles.push(parent);
+  }
+  return { workspace: state.config.workspace?.id || null,
+    roots: snapshot.roots.filter(root => !root.virtual).map(root => root.id).sort(),
+    unavailableIds: unavailableIds.sort(), incompleteRoles: incompleteRoles.sort() };
+}
+
+// Restore known record identities first, then match older backups by content.
+export function projectBackupTree({ tree, virtualRoots, sourceActor, coverage, recordIds }, state, snapshot) {
+  const knownVirtual = new Map(backupRootMappings(snapshot).map(({ id, role }) => [id, role]));
+  const mappings = new Map((virtualRoots || []).map(({ id, role }) => [id, role]));
+  const browserRoots = tree[0]?.children || [];
+  const represented = new Set(browserRoots.flatMap((root, index) => !isManaged(root) ? [rootRole(root, index)] : []));
+  const ambiguous = () => Object.assign(new Error('无法可靠识别快照中的收藏夹根目录，请导入到独立恢复文件夹。'),
+    { code: 'backup-root-mapping' });
+  const live = materialize(state);
+  if ((coverage?.unavailableIds.length || coverage?.incompleteRoles?.length) &&
+    coverage.workspace !== state.config.workspace.id) throw ambiguous();
+  const currentCoverage = backupCoverage(state, snapshot);
+  const unavailable = new Set([...currentCoverage.unavailableIds, ...(coverage?.unavailableIds || [])]);
+  if (!coverage && sourceActor === state.actor) {
+    const physical = new Set(browserRoots.map(root => root.id));
+    for (const [id, node] of Object.entries(state.observed || {})) {
+      if (Object.hasOwn(live.nodes, id) && !physical.has(node.rootNativeId) && !knownVirtual.has(node.rootNativeId)) unavailable.add(id);
+    }
+  }
+  const identities = new Map(coverage?.workspace === state.config.workspace.id ? recordIds : undefined);
+  const matchesByNativeId = new Map();
+  const reserved = new Set();
+  const reserve = (raw, isRoot = false) => {
+    if (isManaged(raw)) return;
+    if (!isRoot && !mappings.has(raw.id)) {
+      let id = identities.get(raw.id);
+      if (!id && sourceActor === state.actor && (!coverage || coverage.workspace === state.config.workspace.id)) {
+        const local = Object.hasOwn(state.bindings, raw.id) && state.bindings[raw.id];
+        const old = local && Object.hasOwn(state.observed || {}, local) && state.observed[local];
+        if (old && old.nativeId === raw.id && old.dateAdded > 0 && old.dateAdded === raw.dateAdded) id = local;
+      }
+      const kind = raw.url === undefined || raw.url === null ? 'folder' : 'bookmark';
+      if (id && !ROOTS.includes(id) && Object.hasOwn(state.records, id) && state.records[id].kind.value === kind && !reserved.has(id)) {
+        reserved.add(id);
+        matchesByNativeId.set(raw.id, id);
+      }
+    }
+    for (const child of raw.children || []) reserve(child);
+  };
+  for (const root of browserRoots) reserve(root, true);
+  const candidates = new Map();
+  const normalizedUrl = url => url !== null && URL.canParse(url) ? new URL(url).href : url;
+  const signature = (parent, kind, title, url) => JSON.stringify([parent, kind, title, url]);
+  for (const [id, record] of Object.entries(state.records || {})) {
+    if (ROOTS.includes(id) || reserved.has(id)) continue;
+    const key = signature(record.parent.value, record.kind.value, record.title.value, normalizedUrl(record.url.value));
+    if (!candidates.has(key)) candidates.set(key, []);
+    candidates.get(key).push({ id, deleted: Boolean(record.deleted.value) });
+  }
+  for (const list of candidates.values()) {
+    list.sort((a, b) => Number(a.deleted) - Number(b.deleted) ||
+      Number(unavailable.has(a.id)) - Number(unavailable.has(b.id)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+  const occupied = new Set(ROOTS);
+  const nodes = {};
+  const children = Object.fromEntries(ROOTS.map(role => [role, []]));
+  const visit = (raw, parent) => {
+    if (isManaged(raw)) return null;
+    const kind = raw.url === undefined || raw.url === null ? 'folder' : 'bookmark';
+    const title = raw.title || '';
+    let role = mappings.get(raw.id);
+    if (virtualRoots === undefined && kind === 'folder') {
+      const known = knownVirtual.get(raw.id);
+      if (known && sourceActor === state.actor) role = known;
+      else if (known || ROOTS.some(root => !represented.has(root) && ROOT_NAMES[root] === title)) throw ambiguous();
+    }
+    if (role) {
+      represented.add(role);
+      for (const child of raw.children || []) {
+        const id = visit(child, role);
+        if (id) children[role].push(id);
+      }
+      return null;
+    }
+    let url = kind === 'bookmark' ? normalizedUrl(raw.url) : null;
+    const key = signature(parent, kind, title, url);
+    const matched = (candidates.get(key) || []).find(entry => !occupied.has(entry.id));
+    const knownId = matchesByNativeId.get(raw.id);
+    const id = (!occupied.has(knownId) && knownId) || matched?.id || crypto.randomUUID();
+    const previousUrl = Object.hasOwn(state.records, id) ? state.records[id].url.value : null;
+    if (normalizedUrl(previousUrl) === url) url = previousUrl;
+    occupied.add(id);
+    nodes[id] = { id, kind, title, url, parent, deleted: false };
+    children[id] = [];
+    if (kind === 'folder') {
+      for (const child of raw.children || []) {
+        const childId = visit(child, id);
+        if (childId) children[id].push(childId);
+      }
+    }
+    return id;
+  };
+  for (const [index, root] of browserRoots.entries()) {
+    const role = rootRole(root, index);
+    if (!role || isManaged(root)) continue;
+    for (const child of root.children || []) {
+      const childId = visit(child, role);
+      if (childId) children[role].push(childId);
+    }
+  }
+  // A peer's new records only identify the logical root. Keep any that the
+  // snapshot cannot place in a physical root it actually covered.
+  for (const role of new Set([...currentCoverage.incompleteRoles, ...(coverage?.incompleteRoles || [])])) {
+    const ids = new Set(live.children[role]);
+    for (const id of ids) {
+      if (!Object.hasOwn(nodes, id)) unavailable.add(id);
+      else for (const child of live.children[id]) ids.add(child);
+    }
+  }
+  retainUncoveredBookmarks(nodes, children, live, unavailable);
+  if (ROOTS.some(role => !represented.has(role) && live.children[role].some(id => !Object.hasOwn(nodes, id)))) throw ambiguous();
+  if (!coverage && sourceActor !== state.actor && Object.keys(live.nodes).some(id => !Object.hasOwn(nodes, id))) throw ambiguous();
+  return { nodes, children, repairs: [] };
+}
+
+// Keep descendants added since capture, together with any parents they need.
+function retainUncoveredBookmarks(nodes, children, live, unavailable) {
+  const keep = new Set([...unavailable].filter(id => Object.hasOwn(live.nodes, id)));
+  for (const id of keep) {
+    for (const child of live.children[id]) keep.add(child);
+  }
+  for (const id of keep) {
+    const { parent } = nodes[id] || live.nodes[id];
+    if (Object.hasOwn(live.nodes, parent) && !Object.hasOwn(nodes, parent)) keep.add(parent);
+  }
+  const parents = new Set();
+  for (const id of keep) {
+    nodes[id] ||= live.nodes[id];
+    if (!Object.hasOwn(children, id)) children[id] = [];
+    parents.add(nodes[id].parent);
+  }
+  for (const parent of parents) {
+    const retained = new Set(children[parent] || []);
+    children[parent] = mergeChildOrder(children[parent] || [],
+      (live.children[parent] || []).filter(id => retained.has(id) || (keep.has(id) && nodes[id].parent === parent)));
   }
 }
 

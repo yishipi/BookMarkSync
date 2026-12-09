@@ -10,6 +10,13 @@ const ID = /^(?:root:(?:toolbar|other|mobile)|[a-zA-Z0-9_-]{8,100})$/;
 const validId = value => typeof value === 'string' && ID.test(value) && !['__proto__', 'constructor', 'prototype'].includes(value);
 const localContexts = new WeakMap();
 
+export const validBookmarkId = value => validId(value) && !ROOTS.includes(value);
+
+// Use the same URL boundary for exchanged bookmarks and backup snapshots.
+export function validBookmarkUrl(value) {
+  return typeof value === 'string' && value.length <= 200000 && URL.canParse(value);
+}
+
 export function freshState(actor = crypto.randomUUID()) {
   return {
     schema: SCHEMA, actor, clock: { time: 0, tick: 0 }, vector: {}, records: {},
@@ -298,7 +305,7 @@ function validateRecord(id, record, vector, compact, compared) {
     const value = register.value;
     if ((field === 'kind' && !['bookmark', 'folder'].includes(value)) ||
       (field === 'title' && (typeof value !== 'string' || value.length > 100000)) ||
-      (field === 'url' && value !== null && (typeof value !== 'string' || value.length > 200000)) ||
+      (field === 'url' && value !== null && !validBookmarkUrl(value)) ||
       (field === 'parent' && !validId(value)) || (field === 'deleted' && typeof value !== 'boolean') ||
       (field === 'children' && !validOrder(value))) {
       throw new Error('交换文件书签内容无效。');
@@ -418,21 +425,20 @@ export function materialize(state) {
   return { nodes, children, repairs };
 }
 
+// Stage the requested values. Conflict acknowledgement follows native application.
 export function restoreRecord(state, id, conflictKey) {
   if (!validId(id) || ROOTS.includes(id) || !Object.hasOwn(state.records, id)) throw new Error('没有可恢复的书签。');
   const record = state.records[id];
+  const restored = [id];
   if (conflictKey) {
     const conflict = state.conflicts.find(item => item.key === conflictKey && item.id === id);
     if (!conflict) throw new Error('恢复记录不存在。');
-    changeFields(state, id, { [conflict.field]: conflict.loser.value, deleted: false });
-    state.resolvedConflicts ||= [];
-    state.resolvedConflicts.push(conflictKey);
-    state.conflicts = state.conflicts.filter(item => item.key !== conflictKey);
-    return;
+    changeFields(state, id, { deleted: false, [conflict.field]: conflict.loser.value });
+    return restored;
   }
   const deletion = record.deleted;
   changeFields(state, id, { deleted: false });
-  if (record.kind.value !== 'folder') return;
+  if (record.kind.value !== 'folder') return restored;
   const descendants = new Set([id]);
   let added = true;
   while (added) {
@@ -447,8 +453,22 @@ export function restoreRecord(state, id, conflictKey) {
     if (childId === id) continue;
     const child = state.records[childId];
     if (child.deleted.value && child.deleted.stamp.actor === deletion.stamp.actor &&
-      child.deleted.stamp.time === deletion.stamp.time) changeFields(state, childId, { deleted: false });
+      child.deleted.stamp.time === deletion.stamp.time) {
+      changeFields(state, childId, { deleted: false });
+      restored.push(childId);
+    }
   }
+  return restored;
+}
+
+export function dismissConflict(state, conflictKey) {
+  if (typeof conflictKey !== 'string' || !conflictKey || conflictKey.length > 400) {
+    throw new Error('恢复记录标识无效。');
+  }
+  const exists = (state.conflicts || []).some(item => item.key === conflictKey);
+  if (!exists) throw new Error('恢复记录不存在。');
+  state.resolvedConflicts = [...new Set([...(state.resolvedConflicts || []), conflictKey])].sort();
+  state.conflicts = state.conflicts.filter(item => item.key !== conflictKey);
 }
 
 // Re-assign unpublished local edits to a fresh actor when a cloned browser

@@ -1,5 +1,6 @@
 import { BrowserBookmarks } from './lib/bookmarks.js';
 import { SyncEngine, browserLabel } from './lib/engine.js';
+import { syncStatusMessage } from './lib/i18n.js';
 import { database, DirectoryExchange } from './lib/storage.js';
 
 const label = browserLabel(navigator);
@@ -17,10 +18,10 @@ function enqueue(task) {
 
 async function showStatus(view) {
   const phase = view.status.phase;
-  const text = phase === 'permission' ? '授权' : phase === 'error' ? '!' : phase === 'paused' ? 'Ⅱ' : '';
+  const text = phase === 'permission' ? '授权' : phase === 'safeguard' ? '⚠' : phase === 'error' ? '!' : phase === 'paused' ? 'Ⅱ' : '';
   await chrome.action.setBadgeText({ text });
-  await chrome.action.setBadgeBackgroundColor({ color: phase === 'error' ? '#b42318' : '#9a6700' });
-  await chrome.action.setTitle({ title: `BookMarkSync · ${view.status.message}` });
+  await chrome.action.setBadgeBackgroundColor({ color: phase === 'error' || phase === 'safeguard' ? '#b42318' : '#9a6700' });
+  await chrome.action.setTitle({ title: `BookMarkSync · ${syncStatusMessage(view.status)}` });
   return view;
 }
 
@@ -85,26 +86,37 @@ chrome.tabs.onActivated.addListener(info => {
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) return false;
+  const recovery = message.recovery || message.deletedPage;
   const commands = {
-    status: () => engine.summary(message.deletedPage),
+    status: () => engine.summary(recovery),
     inspectDirectory: () => engine.inspectDirectory(message.settings || {}),
     configure: () => engine.configure(message.settings || {}),
-    archivePeer: () => engine.archivePeer(message.actor, message.versions, message.deletedPage),
+    archivePeer: () => engine.archivePeer(message.actor, message.versions, recovery),
     permissionRestored: () => engine.permissionRestored(),
     enable: () => engine.setEnabled(true),
     pause: () => engine.setEnabled(false),
     sync: () => synchronize('手动同步', true),
-    restore: () => engine.restore(message.id, message.conflictKey, message.deletedPage),
-    export: async () => ({ schema: 1, createdAt: Date.now(), tree: await chrome.bookmarks.getTree() }),
+    confirmLargeChange: () => engine.run({ force: true, reason: '确认大规模变更', allowLargeChange: message.token, deletedPage: recovery }),
+    restore: () => engine.restore(message.id, message.conflictKey, recovery),
+    dismissConflict: () => engine.dismissConflict(message.conflictKey, recovery),
+    listBackups: () => engine.listBackups(),
+    previewBackupRestore: () => engine.previewBackupRestore(message.options || {}),
+    restoreBackup: () => engine.restoreBackup({ ...(message.options || {}), recoveryOptions: recovery }),
+    resumeFolderImport: () => engine.resumeFolderImport(recovery),
+    discardFolderImport: () => engine.discardFolderImport(message.taskId, recovery),
+    export: () => engine.exportBackup(),
   };
   if (!Object.hasOwn(commands, message?.type)) return false;
   // Status reads committed local state and must stay available during directory I/O.
   const response = message.type === 'status' ? commands.status() : enqueue(async () => {
     const result = await commands[message.type]();
-    if (!['export', 'inspectDirectory'].includes(message.type)) { await ensureAlarm(); await showStatus(result); }
+    if (!['export', 'inspectDirectory', 'listBackups', 'previewBackupRestore'].includes(message.type)) {
+      await ensureAlarm();
+      await showStatus(result);
+    }
     return result;
   });
-  void response.then(result => respond({ ok: true, result }), error => respond({ ok: false, error: error.message }));
+  void response.then(result => respond({ ok: true, result }), error => respond({ ok: false, error: error.message, code: error.code }));
   return true;
 });
 

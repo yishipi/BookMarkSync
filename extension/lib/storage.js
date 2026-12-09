@@ -1,4 +1,4 @@
-import { digest, MAX_FILE_BYTES } from './model.js';
+import { digest, MAX_FILE_BYTES, ROOTS, validBookmarkId, validBookmarkUrl } from './model.js';
 
 const DB_NAME = 'bookmark-sync-local-v1';
 
@@ -75,6 +75,106 @@ const HUB_MARKER = 'BookMarkSync.hub.json';
 const WORKSPACES_DIR = 'workspaces';
 const UNCOMMITTED = Symbol('uncommitted file');
 const INIT_CLAIM = /^BookMarkSync\.init\.([a-f0-9-]{36})\.json$/;
+const BACKUP_NAME = /^backup-([a-zA-Z0-9_-]{8,100})-(\d+)(?:\.[a-f0-9-]{36})?\.json$/;
+
+// Validate the writable tree before either restore mode can use it.
+export function validateBackupPayload(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || value.schema !== 1 ||
+    !Array.isArray(value.tree) || value.tree.length !== 1 || value.tree[0]?.url != null ||
+    !Array.isArray(value.tree[0]?.children) || !value.tree[0].children.length) {
+    throw new Error('备份文件格式无效，无法解析书签树。');
+  }
+  let bookmarks = 0;
+  let folders = 0;
+  let total = 0;
+  const virtualRoots = value.virtualRoots;
+  const coverage = value.coverage;
+  const recordIds = value.recordIds;
+  const nativeOccurrences = new Map();
+  const mapped = new Map();
+  if (Object.hasOwn(value, 'virtualRoots')) {
+    if (!Array.isArray(virtualRoots)) throw new Error('备份中的收藏夹根目录映射无效。');
+    for (const root of virtualRoots) {
+      if (typeof root?.id !== 'string' || !root.id || !ROOTS.includes(root.role) || mapped.has(root.id)) {
+        throw new Error('备份中的收藏夹根目录映射无效。');
+      }
+      mapped.set(root.id, false);
+    }
+  }
+  const visit = (nodes, depth) => {
+    if (depth > 128) throw new Error('备份文件文件夹层级过深，无法恢复。');
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) throw new Error('备份文件包含无效书签节点。');
+      if (node.unmodifiable || node.folderType === 'managed') continue;
+      if (++total > 100000) throw new Error('备份文件的书签数量超过限制。');
+      const folder = node.url === undefined || node.url === null;
+      if (mapped.has(node.id)) {
+        if (!depth || !folder || mapped.get(node.id)) throw new Error('备份中的收藏夹根目录映射无效。');
+        mapped.set(node.id, true);
+      }
+      if (recordIds !== undefined && typeof node.id === 'string') {
+        const writableItem = depth > 0 && !mapped.has(node.id);
+        nativeOccurrences.set(node.id, !nativeOccurrences.has(node.id) && writableItem);
+      }
+      if (folder) {
+        if (depth > 0) folders++;
+        if (!Array.isArray(node.children)) throw new Error('备份文件文件夹子节点格式无效。');
+        visit(node.children, depth + 1);
+      } else {
+        if (!depth) throw new Error('备份的顶层收藏夹格式无效。');
+        if (Object.hasOwn(node, 'children')) throw new Error('备份文件的书签不能携带子节点。');
+        if (!validBookmarkUrl(node.url)) {
+          throw new Error('备份文件包含浏览器无法解析的书签网址。');
+        }
+        bookmarks++;
+      }
+      if (node.title !== undefined && (typeof node.title !== 'string' || node.title.length > 100000)) {
+        throw new Error('备份文件包含无效书签标题。');
+      }
+    }
+  };
+  visit(value.tree[0].children, 0);
+  if ([...mapped.values()].includes(false)) throw new Error('备份中的收藏夹根目录映射无效。');
+  if (Object.hasOwn(value, 'coverage')) {
+    const physicalRoots = new Set(value.tree[0].children.filter(node => !node.unmodifiable && node.folderType !== 'managed')
+      .map(node => node.id));
+    if (!coverage || (coverage.workspace !== null && (typeof coverage.workspace !== 'string' || !UUID.test(coverage.workspace))) ||
+        !Array.isArray(coverage.roots) || coverage.roots.some(id => typeof id !== 'string' || !physicalRoots.has(id)) ||
+        !Array.isArray(coverage.unavailableIds) || coverage.unavailableIds.length > 100000 ||
+        coverage.unavailableIds.some(id => typeof id !== 'string' || !ACTOR_ID.test(id) || FORBIDDEN_KEYS.has(id)) ||
+        (coverage.incompleteRoles !== undefined && (!Array.isArray(coverage.incompleteRoles) ||
+          coverage.incompleteRoles.length > ROOTS.length || coverage.incompleteRoles.some(role => !ROOTS.includes(role))))) {
+      throw new Error('备份中的收藏夹覆盖范围无效。');
+    }
+  }
+  if (recordIds !== undefined) {
+    if (!coverage?.workspace || !Array.isArray(recordIds) || recordIds.length > 100000) {
+      throw new Error('备份中的书签标识映射无效。');
+    }
+    const nativeIds = new Set(), logicalIds = new Set();
+    for (const pair of recordIds) {
+      if (!Array.isArray(pair) || pair.length !== 2) throw new Error('备份中的书签标识映射无效。');
+      const [nativeId, id] = pair;
+      if (typeof nativeId !== 'string' || !nativeId || nativeOccurrences.get(nativeId) === false ||
+        nativeIds.has(nativeId) || !validBookmarkId(id) || logicalIds.has(id)) {
+        throw new Error('备份中的书签标识映射无效。');
+      }
+      nativeIds.add(nativeId);
+      logicalIds.add(id);
+    }
+  }
+  return {
+    schema: 1,
+    createdAt: Number.isSafeInteger(value.createdAt) && value.createdAt > 0 ? value.createdAt : 0,
+    tree: value.tree,
+    ...(virtualRoots === undefined ? {} : { virtualRoots }),
+    ...(coverage === undefined ? {} : { coverage: { workspace: coverage.workspace, roots: coverage.roots,
+      unavailableIds: coverage.unavailableIds, incompleteRoles: coverage.incompleteRoles || [] } }),
+    ...(recordIds === undefined ? {} : { recordIds }),
+    bookmarks,
+    folders,
+  };
+}
 
 export function replicaFileName(actor, publicationId) {
   return `replica-${actor}${publicationId ? '.' + publicationId : ''}.json`;
@@ -142,7 +242,9 @@ export class DirectoryExchange {
     const directoryIssues = [];
     const inspectMarker = async (file, validate, allowEmpty = false) => {
       try {
-        const raw = await readFromHandle(this.rootHandle, file, true, allowEmpty);
+        const raw = allowEmpty
+          ? await readInitializationFile(this.rootHandle, file, true)
+          : await readFromHandle(this.rootHandle, file, true);
         return raw === undefined ? null : validate(raw);
       } catch (error) {
         if (isDirectoryInterruption(error)) throw error;
@@ -218,7 +320,7 @@ export class DirectoryExchange {
     const cleanName = sanitizeWorkspaceName(name);
     const canInitialize = create && !expectedId && !this.workspaceSlug;
     const existing = canInitialize
-      ? await readFromHandle(this.rootHandle, marker, true, true)
+      ? await readInitializationFile(this.rootHandle, marker, true)
       : await this.read(marker, true);
     if (existing !== undefined) {
       const validated = validateWorkspace(existing);
@@ -315,13 +417,13 @@ export class DirectoryExchange {
 
   // Archive only the versions displayed to the user. The legacy filename is
   // mutable, so its digest is excluded without removing the source file.
-  async archiveReplica(actor, versions) {
+  async archiveReplica(actor, versions, workspace) {
     if (typeof actor !== 'string' || !ACTOR_ID.test(actor) || FORBIDDEN_KEYS.has(actor)) {
       throw new Error('设备标识无效，无法归档。');
     }
     const dir = await this.targetHandle();
-    const sources = await readReplicas(dir);
-    const candidates = activeReplicas(sources).filter(item => item.document.writer === actor);
+    const sources = workspace?.snapshots ?? await readReplicas(dir);
+    const candidates = (workspace?.active ?? activeReplicas(sources)).filter(item => item.document.writer === actor);
     const actual = await Promise.all(candidates.map(replicaVersion));
     if (!versions.length || JSON.stringify(actual) !== JSON.stringify(versions)) {
       throw new Error('该设备的副本已变化，请刷新状态后重新确认。');
@@ -371,23 +473,130 @@ export class DirectoryExchange {
     catch (error) { if (error.name !== 'NotFoundError') throw error; }
   }
 
-  async backup(actor, tree) {
+  // Commit a restorable snapshot before attempting optional retention cleanup.
+  async backup(actor, tree, { virtualRoots = [], coverage, recordIds, validationCache } = {}) {
+    const payload = { schema: 1, createdAt: Date.now(), tree, virtualRoots,
+      ...(coverage === undefined ? {} : { coverage }), ...(recordIds === undefined ? {} : { recordIds }) };
+    validateBackupPayload(payload);
     const dir = await this.targetHandle({ create: true });
     const directory = await waitForDirectory(dir.getDirectoryHandle('backups', { create: true }), '打开备份目录');
-    const name = `backup-${actor}-${Date.now()}.json`;
-    await writeToHandle(directory, name, { schema: 1, createdAt: Date.now(), tree });
-    const ours = [];
+    const name = `backup-${actor}-${payload.createdAt}.${crypto.randomUUID()}.json`;
+    const verified = validationCache ?? (this.backupChecks ||= new Map());
+    await writeToHandle(directory, name, payload);
+    try { await pruneBackups(directory, actor, verified); }
+    catch (error) { if (isDirectoryPermissionError(error)) throw error; }
+  }
+
+  async listBackups() {
+    let directory;
+    try {
+      const dir = await this.targetHandle();
+      directory = await waitForDirectory(dir.getDirectoryHandle('backups'), '打开备份目录');
+    } catch (error) {
+      if (isDirectoryInterruption(error)) throw error;
+      if (error.name === 'NotFoundError') return [];
+      throw error;
+    }
+    const candidates = [];
     const entries = directory.entries();
     for (;;) {
       const next = await waitForDirectory(entries.next(), '列出备份目录');
       if (next.done) break;
-      const [entry, handle] = next.value;
-      if (handle.kind === 'file' && entry.startsWith(`backup-${actor}-`) && /^backup-[a-zA-Z0-9_-]+-\d+\.json$/.test(entry)) ours.push(entry);
+      const [name, handle] = next.value;
+      const match = BACKUP_NAME.exec(name);
+      if (handle.kind !== 'file' || !match) continue;
+      candidates.push({ name, actor: match[1], timestamp: Number(match[2]) || 0, handle });
     }
-    for (const old of ours.sort().slice(0, -10)) {
-      await waitForDirectory(directory.removeEntry(old), '清理旧备份');
+    candidates.sort((a, b) => b.timestamp - a.timestamp || b.name.localeCompare(a.name));
+    const backups = [];
+    const damaged = [];
+    for (const item of candidates) {
+      if (backups.length === 50) break;
+      try {
+        const { file, payload: summary } = await readBackupSnapshot(item.handle, item.name);
+        backups.push({
+          name: item.name,
+          actor: item.actor,
+          createdAt: summary.createdAt || item.timestamp || file.lastModified,
+          size: file.size,
+          bookmarks: summary.bookmarks,
+          folders: summary.folders,
+        });
+      } catch (error) {
+        if (isDirectoryInterruption(error)) throw error;
+        if (damaged.length === 50) continue;
+        damaged.push({
+          name: item.name,
+          actor: item.actor,
+          createdAt: item.timestamp,
+          size: 0,
+          bookmarks: 0,
+          folders: 0,
+          corrupted: true,
+          error: error.message,
+        });
+      }
     }
+    // A run of failed writes must not hide the remaining usable recovery points.
+    backups.push(...damaged.slice(0, 50 - backups.length));
+    backups.sort((a, b) => b.createdAt - a.createdAt || b.name.localeCompare(a.name));
+    return backups;
   }
+
+  async readBackup(name) {
+    const match = typeof name === 'string' && BACKUP_NAME.exec(name);
+    if (!match) throw new Error('备份文件名无效。');
+    const dir = await this.targetHandle();
+    const directory = await waitForDirectory(dir.getDirectoryHandle('backups'), '打开备份目录');
+    const raw = await readFromHandle(directory, name, false);
+    return { ...validateBackupPayload(raw), sourceActor: match[1] };
+  }
+}
+
+// Only readable, valid snapshots can displace an older backup.
+async function pruneBackups(directory, actor, verified) {
+  const ours = [];
+  const entries = directory.entries();
+  for (;;) {
+    const next = await waitForDirectory(entries.next(), '列出备份目录');
+    if (next.done) break;
+    const [name, handle] = next.value;
+    const match = BACKUP_NAME.exec(name);
+    if (handle.kind === 'file' && match?.[1] === actor) ours.push({ name, handle, timestamp: Number(match[2]) });
+  }
+  if (ours.length <= 10) return;
+  ours.sort((a, b) => b.timestamp - a.timestamp || b.name.localeCompare(a.name));
+  const retained = new Map();
+  let healthy = 0;
+  for (const { name, handle } of ours) {
+    if (healthy < 10) {
+      try {
+        const file = await waitForDirectory(handle.getFile(), '读取备份信息');
+        // Metadata can survive a file replacement. Only a matching content hash
+        // can reuse payload validation when an older recovery point is at stake.
+        const content = await readJsonText(file, name);
+        const hash = await digest(content);
+        if (verified.get(name) !== hash) validateBackupPayload(parseJsonFile(content, name));
+        retained.set(name, hash);
+        healthy++;
+      } catch (error) { if (isDirectoryInterruption(error)) throw error; }
+      continue;
+    }
+    try { await waitForDirectory(directory.removeEntry(name), '清理旧备份'); }
+    catch (error) { if (isDirectoryInterruption(error)) throw error; }
+  }
+  verified.clear();
+  for (const [name, version] of retained) verified.set(name, version);
+}
+
+async function readBackupSnapshot(handle, name) {
+  const file = await waitForDirectory(handle.getFile(), '读取备份信息');
+  const payload = await validateBackupFile(file, name);
+  return { file, payload };
+}
+
+async function validateBackupFile(file, name) {
+  return validateBackupPayload(await readJsonFile(file, name));
 }
 
 // A browser's writable-stream lock is not shared with other browser processes.
@@ -395,7 +604,7 @@ export class DirectoryExchange {
 // only the lowest ticket create the shared marker. A committed marker lets all
 // contenders proceed even if its creator closes before removing its ticket.
 async function initializeSingle(dir, created) {
-  const readMarker = () => readFromHandle(dir, WORKSPACE_MARKER, true, true);
+  const readMarker = () => readInitializationFile(dir, WORKSPACE_MARKER, true);
   const own = `BookMarkSync.init.${created.id}.json`;
   const existing = await readMarker();
   if (existing !== undefined) return validateWorkspace(existing);
@@ -442,12 +651,22 @@ async function initializationClaims(dir) {
     if (next.done) return claims;
     const [name, handle] = next.value;
     if (handle.kind !== 'file' || !INIT_CLAIM.test(name)) continue;
-    let claim;
-    try { claim = await readFromHandle(dir, name, true, true); }
-    catch (error) { if (error.name === 'NotFoundError') continue; throw error; }
+    const claim = await readInitializationFile(dir, name, true);
     if (claim === undefined) continue; // Stream has not committed an intent yet.
     if (!Number.isSafeInteger(claim?.ticket) || claim.ticket < 0) throw new Error(`单一目录初始化记录无效：${name}`);
     claims.push({ name, ticket: claim.ticket });
+  }
+}
+
+// A concurrent ticket commit can invalidate the File returned by getFile().
+async function readInitializationFile(dir, name, allowEmpty) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await readFromHandle(dir, name, true, allowEmpty); }
+    catch (error) {
+      if (error.name === 'NotFoundError') return undefined;
+      if (attempt >= 3 || !['InvalidStateError', 'NotReadableError'].includes(error.name)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
   }
 }
 
@@ -468,7 +687,7 @@ async function readFromHandle(dir, name, optional = false, allowEmpty = false) {
 async function readHubForCreation(dir) {
   const deadline = Date.now() + 1000;
   for (;;) {
-    const marker = await readFromHandle(dir, HUB_MARKER, true, UNCOMMITTED);
+    const marker = await readInitializationFile(dir, HUB_MARKER, UNCOMMITTED);
     if (marker !== UNCOMMITTED) return marker;
     if (Date.now() >= deadline) throw new Error('多工作区标识尚未写入完整。请待另一端完成，或检查 BookMarkSync.hub.json。');
     await new Promise(resolve => setTimeout(resolve, 25));
@@ -550,8 +769,13 @@ async function readReplicas(dir, { ignoreDamaged = false, unreadable } = {}) {
       const document = await readJsonFile(file, name);
       const archiveKey = archivedReplicas.has(name) ? archiveName(name, await digest(document)) : undefined;
       const archive = archiveKey && archived.get(archiveKey);
-      const isArchived = !!archive && (await waitForDirectory(archive.getFile(), '读取归档信息')).size > 0;
+      let isArchived = false;
+      if (archive) {
+        try { isArchived = Boolean(await readArchivedReplica(archive, archiveKey)); }
+        catch (error) { if (isDirectoryInterruption(error)) throw error; }
+      }
       documents.push({ name, document, modified: file.lastModified, archived: isArchived,
+        ...(archive ? { archiveCandidateKey: archiveKey } : {}),
         ...(isArchived ? { archiveKey, archiveHandle: archive } : {}) });
     } catch (error) {
       if (isDirectoryInterruption(error)) throw error;
@@ -612,11 +836,18 @@ async function listPeerSummaries(dir) {
   return peers;
 }
 
-async function readJsonFile(file, name) {
+async function readJsonText(file, name) {
   if (file.size > MAX_FILE_BYTES) throw new Error(`交换文件超过 20 MiB：${name}`);
-  const content = await waitForDirectory(file.text(), '读取共享文件');
+  return waitForDirectory(file.text(), '读取共享文件');
+}
+
+function parseJsonFile(content, name) {
   try { return JSON.parse(content); }
   catch { throw new Error(`文件无法完整读取：${name}。已保留本地书签，将在下次重试。`); }
+}
+
+async function readJsonFile(file, name) {
+  return parseJsonFile(await readJsonText(file, name), name);
 }
 
 function sanitizeWorkspaceName(name) {

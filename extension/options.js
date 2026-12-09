@@ -1,25 +1,64 @@
 import { browserLabel, suggestProfileLabel } from './lib/engine.js';
+import { applyI18n, formatGuardBatch, syncStatusMessage, t, uiLanguage } from './lib/i18n.js';
 import { database } from './lib/storage.js';
 
 const element = id => document.getElementById(id);
+const messageText = (key, ...values) => t(key, '', values.length ? values.map(String) : undefined);
 const defaultLabel = await browserLabel(navigator);
 let view;
 let busy = false;
 let initialized = false;
 let pendingPicker = null;
+let pendingBackup = null;
 let workspaceNameBaseline = '';
+let safeguardBaseline = 0.5;
+let searchDebounce;
+let recoveryRequest = 0;
+let recoveryPage = 0;
+
+applyI18n();
 
 async function command(type, fields = {}) {
   const response = await chrome.runtime.sendMessage({ type, ...fields });
-  if (!response?.ok) throw new Error(response?.error || '扩展后台暂时无法连接，请稍后重试。');
+  if (!response?.ok) throw Object.assign(new Error(response?.error || t('statusUnavailable', '扩展后台暂时无法连接，请稍后重试。')),
+    { code: response?.code });
   return response.result;
 }
 
 function formatTime(value) {
-  return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '尚未同步';
+  return value ? new Date(value).toLocaleString(uiLanguage(), { hour12: false }) : t('notSynced', '尚未同步');
 }
 
-function row(title, description, action, actionLabel = '恢复') {
+function recoveryQuery(page = recoveryPage) {
+  return {
+    deletedPage: page,
+    query: element('recovery-query')?.value?.trim() || '',
+    filter: element('recovery-filter')?.value || 'all',
+  };
+}
+
+function sameRecoveryQuery(a, b) {
+  return a.deletedPage === b.deletedPage && a.query === b.query && a.filter === b.filter;
+}
+
+// Read-only refreshes can overlap. Render only the current request and filters.
+async function refreshRecovery(page = recoveryPage) {
+  recoveryPage = page;
+  const request = ++recoveryRequest;
+  if (busy) return;
+  const recovery = recoveryQuery();
+  const isCurrent = () => !busy && request === recoveryRequest && sameRecoveryQuery(recovery, recoveryQuery());
+  try {
+    const next = await command('status', { recovery });
+    if (!isCurrent()) return;
+    recoveryPage = next.deletedPage;
+    render(next);
+  } catch (error) {
+    if (isCurrent() && !initialized) showError(error);
+  }
+}
+
+function row(title, description, action, actionLabel = t('restoreItem')) {
   const outer = document.createElement('div');
   outer.className = 'row';
   const content = document.createElement('div');
@@ -29,7 +68,18 @@ function row(title, description, action, actionLabel = '恢复') {
   detail.textContent = description;
   content.append(heading, detail);
   outer.append(content);
-  if (action) {
+  if (Array.isArray(action) && action.length) {
+    const group = document.createElement('div');
+    group.className = 'row-actions';
+    for (const item of action) {
+      const button = document.createElement('button');
+      button.textContent = item.label;
+      if (item.className) button.className = item.className;
+      button.onclick = () => runAction(item.onClick);
+      group.append(button);
+    }
+    outer.append(group);
+  } else if (action) {
     const button = document.createElement('button');
     button.textContent = actionLabel;
     button.onclick = () => runAction(action);
@@ -54,35 +104,34 @@ async function closePicker() {
 function openPicker(info, directoryKey) {
   pendingPicker = { info, directoryKey };
   element('workspace-picker').hidden = false;
-  element('picker-title').textContent = `目录「${info.directoryName}」中的工作区`;
-  element('picker-hint').textContent = info.mode === 'empty'
-    ? '这是一个空目录：可直接按单一目录连接，或新建命名工作区以便多 Profile 在同一总目录下隔离同步。'
-    : '选择一个已有工作区加入，或在当前总目录下新建独立工作区。';
+  element('picker-title').textContent = messageText('pickerFolder', info.directoryName);
+  element('picker-hint').textContent = t(info.mode === 'empty' ? 'pickerEmpty' : 'pickerExisting');
   element('connect-single').hidden = info.mode !== 'empty';
   element('picker-list').replaceChildren();
   for (const issue of info.directoryIssues || []) {
-    element('picker-list').append(row(`${issue.file}（暂不可用）`, issue.message));
+    element('picker-list').append(row(messageText('pickerUnavailable', issue.file), issue.message));
   }
   for (const item of info.workspaces || []) {
     const isCurrent = item.workspace.id === view?.config?.workspace?.id && item.slug === view?.config?.workspaceSlug;
     const peerText = item.peers?.length
-      ? `已有设备：${item.peers.map(p => `${p.label || '未命名'} (#${p.actor.slice(0, 6)})`).join('、')}`
-      : '暂无其他设备发布记录';
-    const title = `${item.workspace.name || item.slug} · ${item.workspace.id.slice(0, 8)}${isCurrent ? '（当前）' : ''}`;
+      ? messageText('pickerDevices', item.peers.map(p => `${p.label || t('untitled')} (#${p.actor.slice(0, 6)})`).join(', '))
+      : t('pickerNoDevices');
+    const name = `${item.workspace.name || item.slug} · ${item.workspace.id.slice(0, 8)}`;
+    const title = isCurrent ? messageText('pickerCurrent', name) : name;
     element('picker-list').append(row(title, peerText, async () => {
       await connectWorkspace({ workspaceSlug: item.slug, expectedWorkspaceId: item.workspace.id, connection: 'join' }, item.peers);
-    }, isCurrent ? '重新连接' : '加入此工作区'));
+    }, t(isCurrent ? 'pickerReconnect' : 'pickerJoin')));
   }
   for (const item of info.unavailableWorkspaces || []) {
-    element('picker-list').append(row(`${item.slug}（暂不可用）`, item.message));
+    element('picker-list').append(row(messageText('pickerUnavailable', item.slug), item.message));
   }
   if (!info.workspaces?.length && !info.unavailableWorkspaces?.length && !info.directoryIssues?.length && info.mode === 'hub') {
-    element('picker-list').append(row('暂无工作区', '在下方输入名称创建第一个工作区。'));
+    element('picker-list').append(row(t('pickerNoWorkspaces'), t('pickerFirstWorkspace')));
   }
   if (info.workspace) {
-    element('picker-list').append(row(info.workspace.name || '根目录工作区', '传统单一目录', async () => {
+    element('picker-list').append(row(info.workspace.name || t('pickerRoot'), t('singleWorkspace'), async () => {
       await connectWorkspace({ workspaceSlug: null, expectedWorkspaceId: info.workspace.id, connection: 'join' }, info.peers);
-    }, '连接根目录'));
+    }, t('pickerConnectRoot')));
   }
 }
 
@@ -90,14 +139,14 @@ async function confirmConnection(selection) {
   let result = await command('configure', { settings: selection });
   while (result.switchPreview) {
     const p = result.switchPreview;
-    const receive = p.inboundDetails.map(item => item.title).join('、');
-    const send = p.outboundTitles.join('、');
+    const receive = p.inboundDetails.map(item => item.title).join(', ');
+    const send = p.outboundTitles.join(', ');
     const message = [
-      `切换到「${p.title}」后会合并当前浏览器 Profile 的整份书签。`,
-      `本端预计变更 ${p.inbound.total} 项${receive ? '，包括 ' + receive : ''}。`,
-      `目标工作区预计接收 ${p.outbound} 项${send ? '，包括 ' + send : ''}。`,
-      '个人和工作书签需要隔离时，请取消并使用不同的浏览器 Profile。',
-      '是否确认切换并合并这些书签？',
+      messageText('switchPreviewTitle', p.title),
+      messageText('switchPreviewReceive', p.inbound.total) + (receive ? ' ' + messageText('switchPreviewExamples', receive) : ''),
+      messageText('switchPreviewSend', p.outbound) + (send ? ' ' + messageText('switchPreviewExamples', send) : ''),
+      t('switchPreviewIsolation'),
+      t('switchPreviewConfirm'),
     ];
     if (!window.confirm(message.join('\n'))) return null;
     result = await command('configure', { settings: { ...selection, switchConsent: p.key } });
@@ -119,34 +168,50 @@ async function connectWorkspace(selection, peers = []) {
   if (!next) return;
   element('label').value = next.config.label || label;
   await closePicker();
-  render(next, { resetWorkspaceName: true });
+  render(next, { resetWorkspaceName: true, resetSafeguard: true });
 }
 
 // Refresh the settings and the current page of recovery records.
-function render(next, { resetWorkspaceName = false } = {}) {
+function render(next, { resetWorkspaceName = false, resetSafeguard = false } = {}) {
   const previouslyViewedWorkspace = view?.config.workspace?.id;
   view = next;
   const phase = view.status.phase;
-  const labels = { setup: '开始设置', preview: '等待开始', ready: '自动同步中', paused: '已暂停', permission: '需要目录授权', error: '等待重试' };
-  element('status-title').textContent = labels[phase] || '本地书签同步';
-  element('status-message').textContent = view.status.message;
+  const labels = {
+    setup: t('phaseSetup', '开始设置'),
+    preview: t('phasePreview', '等待开始'),
+    ready: t('phaseReady', '自动同步中'),
+    paused: t('phasePaused', '已暂停'),
+    permission: t('phasePermission', '需要目录授权'),
+    safeguard: t('phaseSafeguard', '安全熔断已拦截'),
+    error: t('phaseError', '等待重试'),
+  };
+  element('status-title').textContent = labels[phase] || t('settingsTitle');
+  element('status-message').textContent = syncStatusMessage(view.status);
   element('status-dot').className = `dot ${phase}`;
   element('browser-label').textContent = view.config.label || defaultLabel;
   element('bookmark-count').textContent = view.bookmarks.toLocaleString();
   element('folder-count').textContent = view.folders.toLocaleString();
-  element('last-sync').textContent = view.status.lastSync ? new Date(view.status.lastSync).toLocaleTimeString('zh-CN', { hour12: false }) : '尚未同步';
-  element('directory-name').textContent = view.config.directoryName || '尚未连接目录';
+  element('last-sync').textContent = view.status.lastSync
+    ? new Date(view.status.lastSync).toLocaleTimeString(uiLanguage(), { hour12: false })
+    : t('notSynced', '尚未同步');
+  element('directory-name').textContent = view.config.directoryName || t('noSharedFolder');
   const ws = view.config.workspace;
   if (ws) {
-    const wsTitle = ws.name ? `工作区「${ws.name}」` : `工作区 ${ws.id.slice(0, 8)}`;
-    const modeHint = view.config.workspaceSlug ? `多工作区 ${view.config.workspaceSlug}` : '单一目录';
+    const wsTitle = messageText('workspaceDisplay', ws.name || ws.id.slice(0, 8));
+    const modeHint = view.config.workspaceSlug ? messageText('hubWorkspace', view.config.workspaceSlug) : t('singleWorkspace');
     element('workspace-name').textContent = `${wsTitle} · ${ws.id.slice(0, 8)} · ${modeHint}`;
   } else {
-    element('workspace-name').textContent = '首次连接后会显示合并预览，不会立即修改书签。';
+    element('workspace-name').textContent = t('directoryPreview');
   }
   if (!initialized) {
     element('label').value = view.config.label || defaultLabel;
     element('interval').value = String(view.config.intervalSeconds);
+  }
+  const safeguardInput = element('safeguard');
+  if (!initialized || resetSafeguard || Number(safeguardInput.value) === safeguardBaseline) {
+    const guard = view.config.safeguard;
+    safeguardBaseline = guard?.enabled === false ? 0 : (guard?.ratio ?? 0.5);
+    safeguardInput.value = String(safeguardBaseline);
   }
   const workspaceInput = element('workspace-label');
   if (!initialized || resetWorkspaceName || previouslyViewedWorkspace !== ws?.id || workspaceInput.value.trim() === workspaceNameBaseline) {
@@ -154,72 +219,105 @@ function render(next, { resetWorkspaceName = false } = {}) {
     workspaceInput.value = workspaceNameBaseline;
   }
   initialized = true;
-  element('enable').hidden = !ws || view.config.enabled || phase === 'permission';
-  element('enable').textContent = view.status.lastSync ? '恢复自动同步' : '开始自动同步';
-  element('sync').hidden = !ws || (phase === 'preview' && !view.status.lastSync) || phase === 'permission';
-  element('pause').hidden = !view.config.enabled;
+  const blocked = phase === 'permission' || phase === 'safeguard';
+  element('enable').hidden = !ws || view.config.enabled || blocked;
+  element('enable').textContent = view.status.lastSync ? t('btnResume', '恢复自动同步') : t('btnEnable', '开始自动同步');
+  element('sync').hidden = !ws || (phase === 'preview' && !view.status.lastSync) || blocked;
+  element('pause').hidden = !view.config.enabled || phase === 'safeguard';
   element('grant').hidden = phase !== 'permission';
+  element('resume-folder-import').hidden = !view.folderImportPending;
+  element('discard-folder-import').hidden = !view.folderImportPending;
   element('save').hidden = !ws;
   element('switch-workspace').hidden = !ws || phase === 'permission';
-  element('choose').textContent = ws ? '更换目录' : '选择目录';
+  element('choose').textContent = t(ws ? 'changeDirectory' : 'chooseDirectory');
+  const guardState = phase === 'safeguard' ? view.status.safeguard : null;
+  const guardBatches = guardState ? guardState.batches || [guardState] : [];
+  element('safeguard-box').hidden = !guardState;
+  if (guardState) {
+    element('safeguard-detail').textContent = guardBatches.map(formatGuardBatch).join(' ');
+  }
   const plan = view.status.plan;
   element('plan').hidden = phase !== 'preview' || !plan;
   if (plan) {
-    const reorderText = plan.reorders ? `，调整排序 ${plan.reorders} 个文件夹` : '';
-    element('plan').textContent = `本端预计：新增 ${plan.creates}，更新 ${plan.updates}，移动 ${plan.moves}，删除 ${plan.removes}${reorderText}。首次合并的匹配歧义会保留；完整备份在应用前保存。`;
+    const counts = messageText('backupChangeCounts', plan.creates, plan.updates, plan.moves, plan.removes, plan.reorders || 0);
+    element('plan').textContent = messageText('syncPreviewCounts', counts);
   }
   const cloudWarning = phase === 'preview' && !view.status.lastSync && (view.status.peers?.length || view.status.usesArchivedData);
   element('plan-cloud-note').hidden = !cloudWarning;
   if (cloudWarning) {
-    const peerNames = view.status.peers?.map(peer => peer.label || '另一端').join('、');
-    const source = peerNames ? `该工作区已有其他端（${peerNames}）。` : '该工作区有其他端留下的归档书签。';
-    element('plan-cloud-note').textContent = `多 Profile 提醒：${source}若各 Profile 开启了不同账号的浏览器云同步，合并后的书签会同步到各自云账号，请确认无需隔离。`;
+    const peerNames = view.status.peers?.map(peer => peer.label || t('otherDevice')).join(', ');
+    const source = peerNames ? messageText('syncPreviewPeers', peerNames) : t('syncPreviewArchive');
+    element('plan-cloud-note').textContent = source + ' ' + t('syncPreviewCloud');
   }
   const planDetails = view.status.planDetails || [];
-  const showDetails = phase === 'preview' && planDetails.length > 0;
+  const showDetails = (phase === 'preview' || phase === 'safeguard') && planDetails.length > 0;
   element('plan-details').hidden = !showDetails;
   if (showDetails) {
-    const opLabels = { create: '新增', update: '更新', move: '移动', remove: '删除', reorder: '重排' };
-    element('plan-details-summary').textContent = `查看预计变更明细（显示 ${planDetails.length} / ${plan?.total || planDetails.length} 项）`;
+    const totalCount = guardState ? guardBatches.reduce((sum, batch) => sum + batch.removes, 0) : (plan?.total || planDetails.length);
+    element('plan-details-summary').textContent = t('planDetailsCount', `查看预计变更明细（${planDetails.length} / ${totalCount}）`,
+      [String(planDetails.length), String(totalCount)]);
     element('plan-details-list').replaceChildren();
-    for (const item of planDetails) {
-      const kind = item.kind === 'folder' ? '文件夹' : '书签';
-      const detail = item.parentTitle ? `位置：${item.parentTitle}` : '调整同级子项顺序';
-      element('plan-details-list').append(row(`[${opLabels[item.op] || item.op}] ${item.title} · ${kind}`, detail));
-    }
+    for (const item of planDetails) element('plan-details-list').append(planRow(item));
   }
   element('peers').replaceChildren();
   for (const peer of view.status.peers || []) {
     const shortId = peer.actor.slice(0, 6);
+    const label = peer.label || t('otherDevice');
     element('peers').append(row(
-      `${peer.label || '另一端'} · #${shortId}`,
-      `最近发布 ${formatTime(peer.modified)}`,
+      `${label} · #${shortId}`,
+      messageText('peerLastPublish', formatTime(peer.modified)),
       async () => {
-        if (!window.confirm(`确定归档「${peer.label || '另一端'} (#${shortId})」当前显示的副本吗？\n归档保存在 backups/archived-replicas/。该设备再次发布时会重新出现在列表中。`)) return;
-        render(await command('archivePeer', { actor: peer.actor, versions: peer.versions, deletedPage: view.deletedPage }));
+        if (!window.confirm(messageText('peerArchiveConfirm', `${label} (#${shortId})`))) return;
+        render(await command('archivePeer', { actor: peer.actor, versions: peer.versions, recovery: recoveryQuery() }));
       },
-      '移除离线端',
+      t('peerArchive'),
     ));
   }
-  if (!view.status.peers?.length) element('peers').append(row('等待另一端', '请在另一个浏览器或 Profile 中安装扩展，连接同一工作区并开始同步。'));
+  if (!view.status.peers?.length) element('peers').append(row(t('peerWaiting'), t('peersPlaceholder')));
   element('recovery').replaceChildren();
   for (const conflict of view.conflicts.slice(0, 30)) {
-    const fields = { title: '标题', url: '网址', parent: '位置', deleted: '删除状态' };
-    element('recovery').append(row(`${conflict.title} · ${fields[conflict.field]}冲突`,
-      `保留版本：${String(conflict.loser.value).slice(0, 220)} · ${formatTime(conflict.loser.stamp.time)}`,
-      async () => render(await command('restore', { id: conflict.id, conflictKey: conflict.key, deletedPage: view.deletedPage }))));
+    const fields = { title: 'conflictTitle', url: 'conflictUrl', parent: 'conflictParent', deleted: 'conflictDeleted' };
+    const display = (value, formatted) => conflict.field === 'deleted'
+      ? t(value ? 'conflictRemovedValue' : 'conflictKeptValue')
+      : String(formatted ?? value).slice(0, 120);
+    const winnerText = display(conflict.winner.value, conflict.winnerDisplay);
+    const loserText = display(conflict.loser.value, conflict.loserDisplay);
+    const detail = messageText('conflictDetail', conflict.winnerLabel || t('conflictCurrent'), winnerText,
+      conflict.loserLabel || t('otherDevice'), loserText, formatTime(conflict.loser.stamp.time));
+    element('recovery').append(row(
+      `${conflict.title} · ${messageText('conflictLabel', t(fields[conflict.field]))}`,
+      detail,
+      [
+        {
+          label: conflict.field === 'deleted' && conflict.loser.value
+            ? t('recoveryUseDeletedVersion', '采用删除版本') : t('recoveryRestoreOther', '恢复另一版'),
+          onClick: async () => render(await command('restore', { id: conflict.id, conflictKey: conflict.key, recovery: recoveryQuery() })),
+        },
+        {
+          label: t('recoveryDismiss', '忽略冲突'),
+          onClick: async () => render(await command('dismissConflict', { conflictKey: conflict.key, recovery: recoveryQuery() })),
+        },
+      ],
+    ));
   }
   for (const item of view.deleted) {
-    element('recovery').append(row(`${item.title || '未命名'} · 已删除${item.kind === 'folder' ? '文件夹' : '书签'}`,
-      `${item.url || '恢复文件夹时会恢复同一次删除的子项'} · ${formatTime(item.at)}`,
-      async () => render(await command('restore', { id: item.id, deletedPage: view.deletedPage }))));
+    const title = messageText(item.kind === 'folder' ? 'deletedFolderLabel' : 'deletedBookmarkLabel', item.title || t('untitled'));
+    element('recovery').append(row(title,
+      `${item.url || t('deletedFolderDetail')} · ${formatTime(item.at)}`,
+      async () => render(await command('restore', { id: item.id, recovery: recoveryQuery() }))));
   }
-  if (!view.deleted.length && !view.conflicts.length) element('recovery').append(row('暂无恢复记录', '同时修改产生的冲突版本和已删除内容会显示在这里。'));
+  if (!view.deleted.length && !view.conflicts.length) {
+    const hasFilter = Boolean(element('recovery-query')?.value?.trim()) || (element('recovery-filter')?.value || 'all') !== 'all';
+    element('recovery').append(row(
+      hasFilter ? t('recoveryNoMatch', '没有匹配的恢复记录') : t('recoveryEmpty', '暂无恢复记录'),
+      t(hasFilter ? 'recoveryClearFilters' : 'recoveryEmptyHelp'),
+    ));
+  }
   renderDeletedNavigation();
   const healed = view.status.actorHealed
     ? ` · 克隆配置已自愈 ${view.status.actorHealed.from.slice(0, 6)}→${view.status.actorHealed.to.slice(0, 6)}`
     : '';
-  element('diagnostics').textContent = `本端标识 ${view.actor} · 忽略只读项 ${view.status.ignored || 0} · 恢复记录 ${view.deletedCount} · 最近触发 ${view.status.reason || '尚无'}${view.status.repairs?.length ? ` · 已处理文件夹冲突 ${view.status.repairs.length}` : ''}${healed}`;
+  element('diagnostics').textContent = `本端标识 ${view.actor} · 忽略只读项 ${view.status.ignored || 0} · 恢复记录 ${view.totalDeletedCount ?? view.deletedCount} · 最近触发 ${view.status.reason || '尚无'}${view.status.repairs?.length ? ` · 已处理文件夹冲突 ${view.status.repairs.length}` : ''}${healed}`;
 }
 
 // Keep page boundaries correct after restores or a background refresh.
@@ -227,7 +325,7 @@ function renderDeletedNavigation() {
   if (!view) return;
   const { deletedPage, deletedPages } = view;
   element('deleted-pages').hidden = deletedPages < 2;
-  const pageLabel = `第 ${deletedPage + 1} / ${deletedPages} 页`;
+  const pageLabel = messageText('recoveryPageNumber', deletedPage + 1, deletedPages);
   if (element('deleted-page').textContent !== pageLabel) element('deleted-page').textContent = pageLabel;
   element('deleted-previous').disabled = busy || deletedPage <= 0;
   element('deleted-next').disabled = busy || deletedPage + 1 >= deletedPages;
@@ -236,28 +334,119 @@ function renderDeletedNavigation() {
 async function runAction(action) {
   if (busy) return;
   busy = true;
+  ++recoveryRequest;
   element('notice').hidden = true;
   document.querySelectorAll('button').forEach(button => { button.disabled = true; });
   try { await action(); }
   catch (error) {
-    if (error.name !== 'AbortError') {
-      element('notice').textContent = error.name === 'NotAllowedError' || error.name === 'SecurityError'
-        ? '尚未取得目录读写权限。请重新选择目录并允许访问，或点击“恢复目录授权”。'
-        : error.message;
-      element('notice').hidden = false;
-    }
+    if (error.name !== 'AbortError') showError(error);
   } finally {
     busy = false;
     document.querySelectorAll('button').forEach(button => { button.disabled = false; });
     renderDeletedNavigation();
+    void refreshRecovery();
   }
 }
 
+function showError(error) {
+  let message = error.message;
+  if (error.code === 'permission' || error.name === 'NotAllowedError' || error.name === 'SecurityError') {
+    message = t('recoveryGrantError', '尚未取得目录读写权限。请重新选择目录并允许访问，或点击“恢复目录授权”。');
+  }
+  const backupErrors = {
+    'backup-changed': 'backupChanged',
+    'backup-workspace-required': 'backupWorkspaceRequired',
+    'backup-root-mapping': 'backupRootMapping',
+    'backup-import-pending': 'backupImportPending',
+    'backup-import-changed': 'backupImportChanged',
+    'safeguard-settings-changed': 'safeguardSettingsChanged',
+  };
+  element('notice').textContent = backupErrors[error.code] ? t(backupErrors[error.code], message) : message;
+  element('notice').hidden = false;
+}
+
 function settings() {
+  const ratio = Number(element('safeguard').value);
+  const changed = ratio !== safeguardBaseline;
   return {
     label: element('label').value.trim() || defaultLabel,
     intervalSeconds: Number(element('interval').value),
+    ...(changed ? { safeguard: { enabled: ratio > 0, ratio: ratio || 0.5 }, expectedSafeguardRatio: safeguardBaseline } : {}),
   };
+}
+
+function planRow(item) {
+  const operations = {
+    create: t('planCreate', '新增'), update: t('planUpdate', '更新'), move: t('planMove', '移动'),
+    remove: t('planRemove', '删除'), reorder: t('planReorder', '重排'),
+  };
+  const kind = item.kind === 'folder' ? t('singleFolder', '文件夹') : t('singleBookmark', '书签');
+  const direction = item.direction === 'incoming' ? t('incoming', '拉取') : item.direction === 'outgoing' ? t('outgoing', '发布') : '';
+  const label = [direction, operations[item.op]].filter(Boolean).join(' · ');
+  return row(`[${label}] ${item.title} · ${kind}`,
+    item.parentTitle ? t('planLocation', `位置：${item.parentTitle}`, item.parentTitle) : t('planReorderHint', '调整同级子项顺序'));
+}
+
+function showBackupPreview(preview, options) {
+  pendingBackup = { preview, options };
+  element('backup-preview').hidden = false;
+  const modeLabel = preview.mode === 'folder' ? t('backupImportFolder', '导入为独立恢复文件夹') : t('backupRollback', '整树回滚');
+  element('backup-preview-title').textContent = `${t('backupPreview', '快照恢复预览')} · ${modeLabel} · ${formatTime(preview.createdAt)}`;
+  const p = preview.plan;
+  const snapshotCounts = [String(preview.bookmarks), String(preview.folders)];
+  const countChanges = plan => t('backupChangeCounts',
+    `新增 ${plan.creates}，更新 ${plan.updates}，移动 ${plan.moves}，删除 ${plan.removes}，重排 ${plan.reorders}。`,
+    [plan.creates, plan.updates, plan.moves, plan.removes, plan.reorders].map(String));
+  const local = preview.mode === 'folder'
+    ? t('backupFolderSummary', `将在独立文件夹中导入 ${preview.bookmarks} 条书签和 ${preview.folders} 个文件夹。`, snapshotCounts)
+    : `${t('backupLocalChanges', '本端预计变更')} · ${countChanges(p)}`;
+  const shared = preview.workspacePlan
+    ? `${t('backupSharedChanges', '工作区预计变更')} · ${countChanges(preview.workspacePlan)}` : '';
+  element('backup-preview-summary').textContent = [local, shared].filter(Boolean).join(' ');
+  element('backup-preview-list').replaceChildren();
+  for (const item of preview.details || []) element('backup-preview-list').append(planRow(item));
+  for (const item of preview.workspacePlan?.removed || []) {
+    element('backup-preview-list').append(planRow({ ...item, direction: 'outgoing' }));
+  }
+  if (!p.total && !preview.workspacePlan?.total) {
+    element('backup-preview-list').append(row(t('backupNoChange', '当前书签已与该快照一致'), ''));
+  }
+}
+
+function renderBackups(backups) {
+  element('backups-list').replaceChildren();
+  if (!backups.length) {
+    element('backups-list').append(row(t('backupEmpty'), t('backupEmptyHelp')));
+    return;
+  }
+  for (const item of backups) {
+    if (item.corrupted) {
+      element('backups-list').append(row(messageText('backupDamaged', item.name), item.error || t('backupInvalidFile')));
+      continue;
+    }
+    const sizeKb = Math.max(1, Math.round((item.size || 0) / 1024));
+    element('backups-list').append(row(
+      `${formatTime(item.createdAt)} · ${item.label || item.actor.slice(0, 6)}`,
+      messageText('backupListCounts', item.bookmarks, item.folders, sizeKb),
+      [
+        {
+          label: t('backupReviewRestore', '预览回滚'),
+          className: 'primary',
+          onClick: async () => {
+            const preview = await command('previewBackupRestore', { options: { name: item.name, mode: 'replace' } });
+            showBackupPreview(preview, { name: item.name, mode: 'replace' });
+          },
+        },
+        {
+          label: t('backupImportFolder', '导入为新文件夹'),
+          onClick: async () => {
+            const preview = await command('previewBackupRestore', { options: { name: item.name, mode: 'folder' } });
+            showBackupPreview(preview, { name: item.name, mode: 'folder' });
+          },
+        },
+      ],
+    ));
+  }
 }
 
 element('choose').onclick = () => runAction(async () => {
@@ -278,7 +467,7 @@ element('choose').onclick = () => runAction(async () => {
       connection: 'join', expectedWorkspaceId: info.workspace?.id, expectedConnectionRevision: info.connectionRevision });
     if (next) {
       element('label').value = next.config.label || label;
-      render(next, { resetWorkspaceName: true });
+      render(next, { resetWorkspaceName: true, resetSafeguard: true });
     }
     await database.remove(directoryKey);
   } catch (error) {
@@ -298,31 +487,92 @@ element('connect-single').onclick = () => runAction(async () => {
 });
 element('create-workspace').onclick = () => runAction(async () => {
   const workspaceName = element('new-workspace-name').value.trim();
-  if (!workspaceName) throw new Error('请输入新建工作区的名称，例如“工作书签”或“个人书签”。');
+  if (!workspaceName) throw new Error(t('workspaceNameRequired'));
   await connectWorkspace({ workspaceName, connection: 'new' });
 });
 element('grant').onclick = () => runAction(async () => {
   const handle = await database.get('directory');
-  if (!handle) throw new Error('目录记录不存在，请重新选择目录。');
+  if (!handle) throw new Error(t('directorySelectionMissing'));
   const permission = await handle.requestPermission({ mode: 'readwrite' });
-  if (permission !== 'granted') throw new Error('尚未授予读写权限，自动同步会继续等待。');
+  if (permission !== 'granted') throw new Error(t('recoveryGrantError'));
   render(await command('permissionRestored'));
 });
 element('enable').onclick = () => runAction(async () => render(await command('enable')));
 element('pause').onclick = () => runAction(async () => render(await command('pause')));
 element('sync').onclick = () => runAction(async () => render(await command('sync')));
+element('confirm-safeguard').onclick = () => runAction(async () => {
+  const token = view?.status?.safeguard?.token;
+  if (!token) return;
+  if (!window.confirm(t('confirmSafeguardPrompt', '确认放行已显示的删除并继续同步吗？'))) return;
+  render(await command('confirmLargeChange', { token, recovery: recoveryQuery() }));
+});
+element('pause-safeguard').onclick = () => runAction(async () => {
+  render(await command('pause'));
+  element('recovery-title').scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
 element('save').onclick = () => runAction(async () => {
   const workspaceName = element('workspace-label').value.trim();
   const rename = workspaceName === workspaceNameBaseline ? {} : { workspaceName, updateWorkspaceName: true };
   const next = await command('configure', { settings: { ...settings(), ...rename, expectedWorkspaceId: view?.config.workspace?.id,
     expectedConnectionRevision: view?.config.connectionRevision || null } });
-  render(next, { resetWorkspaceName: true });
+  render(next, { resetWorkspaceName: true, resetSafeguard: true });
 });
-element('deleted-previous').onclick = () => runAction(async () => {
-  render(await command('status', { deletedPage: view.deletedPage - 1 }));
+element('recovery-query').oninput = () => {
+  clearTimeout(searchDebounce);
+  ++recoveryRequest;
+  recoveryPage = 0;
+  searchDebounce = setTimeout(() => {
+    void refreshRecovery();
+  }, 200);
+};
+element('recovery-filter').onchange = () => { clearTimeout(searchDebounce); void refreshRecovery(0); };
+element('deleted-previous').onclick = () => { void refreshRecovery(Math.max(0, recoveryPage - 1)); };
+element('deleted-next').onclick = () => { void refreshRecovery(Math.min(view.deletedPages - 1, recoveryPage + 1)); };
+element('refresh-backups').onclick = () => runAction(async () => {
+  renderBackups(await command('listBackups'));
 });
-element('deleted-next').onclick = () => runAction(async () => {
-  render(await command('status', { deletedPage: view.deletedPage + 1 }));
+element('resume-folder-import').onclick = () => runAction(async () => {
+  const next = await command('resumeFolderImport', { recovery: recoveryQuery() });
+  pendingBackup = null;
+  element('backup-preview').hidden = true;
+  render(next);
+});
+element('discard-folder-import').onclick = () => runAction(async () => {
+  const taskId = view?.folderImportId;
+  if (!taskId || !window.confirm(t('backupDiscardImportPrompt',
+    '放弃未完成的导入？已写入的书签将保留，并在下次正常同步时作为普通书签处理。'))) return;
+  const next = await command('discardFolderImport', { taskId, recovery: recoveryQuery() });
+  pendingBackup = null;
+  element('backup-preview').hidden = true;
+  render(next);
+});
+element('import-backup').onclick = () => {
+  element('import-backup-file').value = '';
+  element('import-backup-file').click();
+};
+element('import-backup-file').onchange = () => runAction(async () => {
+  const file = element('import-backup-file').files?.[0];
+  if (!file) return;
+  if (file.size > 20 * 1024 * 1024) throw new Error(t('backupFileTooLarge'));
+  let parsed;
+  try { parsed = JSON.parse(await file.text()); }
+  catch { throw new Error(t('backupInvalidFile')); }
+  const mode = window.confirm(t('backupModePrompt', '点击“确定”预览整树回滚；点击“取消”预览导入独立文件夹。')) ? 'replace' : 'folder';
+  const preview = await command('previewBackupRestore', { options: { backup: parsed, mode } });
+  showBackupPreview(preview, { backup: parsed, mode });
+});
+element('backup-cancel').onclick = () => {
+  pendingBackup = null;
+  element('backup-preview').hidden = true;
+};
+element('backup-confirm').onclick = () => runAction(async () => {
+  if (!pendingBackup) return;
+  const { preview, options } = pendingBackup;
+  if (preview.mode === 'replace' && !window.confirm(t('backupRestorePrompt', '确认按预览回滚全部书签并将结果同步到工作区吗？'))) return;
+  const next = await command('restoreBackup', { options: { ...options, consentKey: preview.key }, recovery: recoveryQuery() });
+  pendingBackup = null;
+  element('backup-preview').hidden = true;
+  render(next);
 });
 element('export').onclick = () => runAction(async () => {
   const backup = await command('export');
@@ -334,11 +584,7 @@ element('export').onclick = () => runAction(async () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
-void runAction(async () => render(await command('status')));
+void refreshRecovery();
 setInterval(() => {
-  if (busy || document.hidden) return;
-  const deletedPage = view?.deletedPage;
-  void command('status', { deletedPage }).then(next => {
-    if (!busy && view?.deletedPage === deletedPage) render(next);
-  }).catch(() => {});
+  if (!busy && !document.hidden) void refreshRecovery();
 }, 3000);

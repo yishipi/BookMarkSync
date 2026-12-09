@@ -21,6 +21,18 @@ assert.ok(!manifest.host_permissions, '扩展不应申请互联网或 file:// �
 assert.ok(manifest.content_security_policy.extension_pages.includes("connect-src 'none'"));
 assert.ok(!manifest.permissions.includes('nativeMessaging'));
 assert.ok(!manifest.permissions.includes('downloads'));
-const html = await readFile(path.join(root, 'extension/options.html'), 'utf8');
-assert.ok(!/\son\w+=|<script[^>]*>[^<]+<\/script>/i.test(html), '页面不得使用内联脚本');
-console.log('所有 JavaScript 语法、扩展清单、本地权限与 CSP 检查通过。');
+const zhLocale = JSON.parse(await readFile(path.join(root, 'extension/_locales/zh_CN/messages.json'), 'utf8'));
+const enLocale = JSON.parse(await readFile(path.join(root, 'extension/_locales/en/messages.json'), 'utf8'));
+assert.deepEqual(Object.keys(zhLocale).sort(), Object.keys(enLocale).sort(), '中英文语言包键名必须一致');
+for (const page of ['extension/options.html', 'extension/popup.html']) {
+  const html = await readFile(path.join(root, page), 'utf8');
+  assert.ok(!/\son\w+=|<script[^>]*>[^<]+<\/script>/i.test(html), `${page} 不得使用内联脚本`);
+  for (const [, key] of html.matchAll(/data-i18n(?:-label|-placeholder)?="([^"]+)"/g)) {
+    assert.ok(zhLocale[key]?.message && enLocale[key]?.message, `${page} 缺少翻译 ${key}`);
+  }
+  const script = await readFile(path.join(root, page.replace(/\.html$/, '.js')), 'utf8');
+  for (const [, key] of script.matchAll(/\b(?:messageText|t)\(['"](\w+)['"]/g)) {
+    assert.ok(zhLocale[key]?.message && enLocale[key]?.message, `${page} 缺少翻译 ${key}`);
+  }
+}
+console.log('所有 JavaScript 语法、扩展清单、本地权限、语言包与 CSP 检查通过。');

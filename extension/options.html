@@ -3,53 +3,87 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BookMarkSync · 本地书签同步</title>
+  <title data-i18n="settingsTitle">BookMarkSync · 本地书签同步</title>
   <link rel="stylesheet" href="options.css">
   <script type="module" src="options.js"></script>
 </head>
 <body>
   <main>
-    <header><div class="logo" aria-hidden="true">B<span>⇄</span></div><div><p class="eyebrow">CHROME + EDGE · LOCAL</p><h1>让两端收藏保持一致</h1><p class="intro">选择同一个本地目录，之后自动合并你的日常增删改。</p></div></header>
+    <header><div class="logo" aria-hidden="true">B<span>⇄</span></div><div><p class="eyebrow">CHROME + EDGE · LOCAL</p><h1 data-i18n="settingsHeadline">让两端收藏保持一致</h1><p class="intro" data-i18n="settingsIntro">选择同一个本地目录，之后自动合并你的日常增删改。</p></div></header>
     <section class="card status-card" aria-labelledby="status-title">
-      <div class="status-heading"><span class="dot" id="status-dot"></span><h2 id="status-title">正在读取状态…</h2><span class="tag" id="browser-label"></span></div>
+      <div class="status-heading"><span class="dot" id="status-dot"></span><h2 id="status-title" data-i18n="loadingStatus">正在读取状态…</h2><span class="tag" id="browser-label"></span></div>
       <p id="status-message" role="status" aria-live="polite"></p>
-      <div class="metrics"><div><strong id="bookmark-count">—</strong><span>书签</span></div><div><strong id="folder-count">—</strong><span>文件夹</span></div><div><strong id="last-sync">—</strong><span>最近同步</span></div></div>
-      <div class="actions"><button id="enable" class="primary" hidden>开始自动同步</button><button id="sync" class="primary" hidden>立即同步</button><button id="pause" hidden>暂停自动同步</button><button id="grant" class="primary" hidden>恢复目录授权</button></div>
+      <div class="metrics"><div><strong id="bookmark-count">—</strong><span data-i18n="metricBookmarks">书签</span></div><div><strong id="folder-count">—</strong><span data-i18n="metricFolders">文件夹</span></div><div><strong id="last-sync">—</strong><span data-i18n="metricLastSync">最近同步</span></div></div>
+      <div class="actions"><button id="enable" class="primary" data-i18n="btnEnable" hidden>开始自动同步</button><button id="sync" class="primary" data-i18n="btnSyncNow" hidden>立即同步</button><button id="pause" data-i18n="btnPause" hidden>暂停自动同步</button><button id="grant" class="primary" data-i18n="btnGrant" hidden>恢复目录授权</button></div>
+      <div id="safeguard-box" class="safeguard-box" hidden>
+        <strong id="safeguard-title" data-i18n="phaseSafeguard">安全熔断已拦截大规模删除</strong>
+        <p id="safeguard-detail" class="note"></p>
+        <div class="actions">
+          <button id="confirm-safeguard" class="danger" type="button" data-i18n="confirmSafeguard">确认本次变更并继续</button>
+          <button id="pause-safeguard" type="button" data-i18n="pauseSafeguard">保持暂停并检查恢复记录</button>
+        </div>
+      </div>
       <p class="note" id="plan" hidden></p>
       <p class="note warn-note" id="plan-cloud-note" hidden></p>
-      <details id="plan-details" class="sub-details" hidden><summary id="plan-details-summary">查看预计变更明细</summary><div id="plan-details-list" class="list"></div></details>
+      <details id="plan-details" class="sub-details" hidden><summary id="plan-details-summary" data-i18n="planDetails">查看预计变更明细</summary><div id="plan-details-list" class="list"></div></details>
     </section>
     <section class="card" aria-labelledby="directory-title">
-      <div class="section-heading"><h2 id="directory-title">共享目录与工作区</h2><span class="tag subtle">数据只在本地交换</span></div>
-      <p class="description">同一对 Profile 选择同一个工作区；多 Profile 场景可在同一总目录下建立多个独立工作区（如“个人”与“工作”）。</p>
-      <div class="directory"><span aria-hidden="true">▤</span><div><strong id="directory-name">尚未连接目录</strong><small id="workspace-name">首次连接后会显示合并预览，不会立即修改书签。</small></div><div class="directory-actions"><button id="switch-workspace" hidden>切换工作区</button><button id="choose">选择目录</button></div></div>
+      <div class="section-heading"><h2 id="directory-title" data-i18n="directoryHeading">共享目录与工作区</h2><span class="tag subtle" data-i18n="localExchange">数据只在本地交换</span></div>
+      <p class="description" data-i18n="directoryDescription">同一对 Profile 选择同一个工作区；多 Profile 场景可在同一总目录下建立多个独立工作区（如“个人”与“工作”）。</p>
+      <div class="directory"><span aria-hidden="true">▤</span><div><strong id="directory-name" data-i18n="noSharedFolder">尚未连接目录</strong><small id="workspace-name" data-i18n="directoryPreview">首次连接后会显示合并预览，不会立即修改书签。</small></div><div class="directory-actions"><button id="switch-workspace" hidden data-i18n="switchWorkspace">切换工作区</button><button id="choose" data-i18n="chooseDirectory">选择目录</button></div></div>
       <div id="workspace-picker" class="picker" hidden>
-        <div class="section-heading"><strong id="picker-title">选择或新建工作区</strong><button id="picker-cancel" type="button">取消</button></div>
+        <div class="section-heading"><strong id="picker-title" data-i18n="pickerHeading">选择或新建工作区</strong><button id="picker-cancel" type="button" data-i18n="backupCancel">取消</button></div>
         <p id="picker-hint" class="note"></p>
         <div id="picker-list" class="list"></div>
         <div class="settings picker-create">
-          <label>新建工作区名称<input id="new-workspace-name" maxlength="60" autocomplete="off" placeholder="例如：工作书签、个人书签"></label>
-          <button id="create-workspace" class="primary" type="button">新建并连接</button>
-          <button id="connect-single" type="button" hidden>按单一目录连接</button>
+          <label><span data-i18n="newWorkspaceLabel">新建工作区名称</span><input id="new-workspace-name" maxlength="60" autocomplete="off" placeholder="例如：工作书签、个人书签" data-i18n-placeholder="newWorkspaceExample"></label>
+          <button id="create-workspace" class="primary" type="button" data-i18n="createAndConnect">新建并连接</button>
+          <button id="connect-single" type="button" hidden data-i18n="connectSingle">按单一目录连接</button>
         </div>
       </div>
-      <div class="settings"><label>本端名称<input id="label" maxlength="80" autocomplete="off" placeholder="例如：Chrome · 工作"></label><label>工作区名称<input id="workspace-label" maxlength="60" autocomplete="off" placeholder="可选，便于区分多 Profile"></label><label>后台检查间隔<select id="interval"><option value="30">30 秒</option><option value="60">1 分钟</option><option value="120">2 分钟</option><option value="300">5 分钟</option></select></label><button id="save" hidden>保存设置</button></div>
-      <p class="note">首次连接或更换工作区会先显示预览，点击“开始自动同步”后才应用。取消选择或新目录校验失败时，保留原连接。若出现“每次访问时都允许”，可选择该项；授权仍可能失效，需要恢复时会在扩展图标上提醒。</p>
+      <div class="settings"><label><span data-i18n="deviceLabel">本端名称</span><input id="label" maxlength="80" autocomplete="off" placeholder="例如：Chrome · 工作" data-i18n-placeholder="deviceExample"></label><label><span data-i18n="workspaceLabel">工作区名称</span><input id="workspace-label" maxlength="60" autocomplete="off" placeholder="可选，便于区分多 Profile" data-i18n-placeholder="workspaceExample"></label><label><span data-i18n="checkInterval">后台检查间隔</span><select id="interval"><option value="30" data-i18n="interval30s">30 秒</option><option value="60" data-i18n="interval1m">1 分钟</option><option value="120" data-i18n="interval2m">2 分钟</option><option value="300" data-i18n="interval5m">5 分钟</option></select></label><label><span data-i18n="guardSetting">大规模删除熔断</span><select id="safeguard"><option value="0.5" data-i18n="guardDefault">50%（默认）</option><option value="0.3" data-i18n="guardStrict">30%（更严格）</option><option value="0.8" data-i18n="guardRelaxed">80%（较宽松）</option><option value="0" data-i18n="guardOff">关闭熔断</option></select></label><button id="save" hidden data-i18n="saveSettings">保存设置</button></div>
+      <p class="note" data-i18n="directoryNote">首次连接或更换工作区会先显示预览，点击“开始自动同步”后才应用。取消选择或新目录校验失败时，保留原连接。若出现“每次访问时都允许”，可选择该项；授权仍可能失效，需要恢复时会在扩展图标上提醒。</p>
     </section>
-    <section class="card" aria-labelledby="peers-title"><h2 id="peers-title">已发现的其他端</h2><div id="peers" class="list"><p class="description">等待另一浏览器连接相同目录并开始同步。</p></div></section>
+    <section class="card" aria-labelledby="peers-title"><h2 id="peers-title" data-i18n="peersHeading">已发现的其他端</h2><div id="peers" class="list"><p class="description" data-i18n="peersPlaceholder">等待另一浏览器连接相同目录并开始同步。</p></div></section>
     <section class="card" aria-labelledby="recovery-title">
-      <div class="section-heading"><h2 id="recovery-title">恢复记录</h2><button id="export">导出当前书签备份</button></div>
-      <p class="description">删除会传播到另一端。已删除内容和同时编辑产生的冲突版本可在这里恢复；每次应用同步前也会自动在共享目录保留最近 10 份本端备份。</p>
+      <div class="section-heading"><h2 id="recovery-title" data-i18n="recoveryHeading">恢复记录</h2><button id="export" data-i18n="exportBackup">导出当前书签备份</button></div>
+      <p class="description" data-i18n="recoveryDescription">删除会传播到另一端。已删除内容和同时编辑产生的冲突版本可在这里搜索、忽略或恢复；每次应用同步前也会自动在共享目录保留最近 10 份本端备份。</p>
+      <div class="settings recovery-filters">
+        <label><span data-i18n="recoverySearch">搜索恢复记录</span><input data-i18n-placeholder="recoverySearchPlaceholder" id="recovery-query" maxlength="120" autocomplete="off" placeholder="按标题、网址或文件夹路径搜索"></label>
+        <label><span data-i18n="recoveryFilter">筛选类型</span><select id="recovery-filter"><option value="all" data-i18n="recoveryAll">全部记录</option><option value="conflicts" data-i18n="recoveryConflicts">仅冲突</option><option value="folders" data-i18n="recoveryFolders">已删除文件夹</option><option value="bookmarks" data-i18n="recoveryBookmarks">已删除书签</option></select></label>
+      </div>
       <div id="recovery" class="list"></div>
-      <div id="deleted-pages" class="actions" role="group" aria-label="已删除项目分页" hidden>
-        <button id="deleted-previous" aria-controls="recovery">上一页</button>
+      <div id="deleted-pages" class="actions" role="group" aria-label="已删除项目分页" data-i18n-label="recoveryPagination" hidden>
+        <button id="deleted-previous" aria-controls="recovery" data-i18n="recoveryPrevious">上一页</button>
         <span id="deleted-page" class="page-number" aria-live="polite"></span>
-        <button id="deleted-next" aria-controls="recovery">下一页</button>
+        <button id="deleted-next" aria-controls="recovery" data-i18n="recoveryNext">下一页</button>
       </div>
     </section>
-    <details class="card"><summary>同步规则与运行说明</summary><ul><li>首次取并集；标题、网址、位置分别合并。相同字段的同时修改按版本决定，另一版保留恢复记录。</li><li>删除与修改冲突时删除优先。相同网址在不同文件夹内会保留；有歧义的重复项不自动清理。</li><li>书签变更会自动发布；切回窗口、打开管理器标签页时补同步。原生下拉菜单和内置收藏夹面板展开不一定能被检测。</li><li>浏览器在后台或电脑休眠时可能延后检查，恢复运行后继续。首次授权和需要恢复授权时需要你操作。</li><li>自带书签同步可以继续运行，它带来的变更也会进入本地合并。厂商云同步仍按原有设置上传或下载书签；本扩展没有网络请求。</li><li>只读或企业管理的收藏夹不会修改。两端只写自己的交换文件；关闭一端不会删除其书签。</li></ul><p id="diagnostics" class="note"></p></details>
+    <section class="card" aria-labelledby="backups-title">
+      <div class="section-heading">
+        <h2 id="backups-title" data-i18n="backupHistory">历史备份快照与一键回滚</h2>
+        <div class="directory-actions">
+          <button id="refresh-backups" type="button" data-i18n="backupList">读取快照列表</button>
+          <button id="import-backup" type="button" data-i18n="backupUpload">导入备份文件</button>
+          <button id="resume-folder-import" type="button" data-i18n="backupResumeImport" hidden>继续未完成的导入</button>
+          <button id="discard-folder-import" type="button" data-i18n="backupDiscardImport" hidden>放弃未完成导入</button>
+          <input id="import-backup-file" type="file" accept=".json,application/json" hidden>
+        </div>
+      </div>
+      <p class="description" data-i18n="backupsDescription">浏览共享目录 backups/ 中自动保存的快照，或导入之前导出的 JSON 备份。整树回滚会先备份当前书签，再将恢复结果同步到工作区。</p>
+      <div id="backup-preview" class="picker" hidden>
+        <div class="section-heading"><strong id="backup-preview-title" data-i18n="backupPreview">快照恢复预览</strong><button id="backup-cancel" type="button" data-i18n="backupCancel">取消</button></div>
+        <p id="backup-preview-summary" class="note"></p>
+        <div id="backup-preview-list" class="list"></div>
+        <div class="actions">
+          <button id="backup-confirm" class="primary" type="button" data-i18n="backupConfirm">确认执行恢复</button>
+        </div>
+      </div>
+      <div id="backups-list" class="list"><p class="description" data-i18n="backupsPlaceholder">点击“读取快照列表”浏览共享目录中的自动备份，或直接导入本地备份 JSON。</p></div>
+    </section>
+    <details class="card"><summary data-i18n="syncRulesHeading">同步规则与运行说明</summary><ul><li data-i18n="syncRuleMerge">首次取并集；标题、网址、位置分别合并。相同字段的同时修改按版本决定，另一版保留恢复记录。</li><li data-i18n="syncRuleDeletion">删除与修改冲突时删除优先。相同网址在不同文件夹内会保留；有歧义的重复项不自动清理。</li><li data-i18n="syncRuleTiming">书签变更会自动发布；切回窗口、打开管理器标签页时补同步。原生下拉菜单和内置收藏夹面板展开不一定能被检测。</li><li data-i18n="syncRuleAccess">浏览器在后台或电脑休眠时可能延后检查，恢复运行后继续。首次授权和需要恢复授权时需要你操作。</li><li data-i18n="syncRuleCloud">自带书签同步可以继续运行，它带来的变更也会进入本地合并。厂商云同步仍按原有设置上传或下载书签；本扩展没有网络请求。</li><li data-i18n="syncRuleManaged">只读或企业管理的收藏夹不会修改。两端只写自己的交换文件；关闭一端不会删除其书签。</li></ul><p id="diagnostics" class="note"></p></details>
     <p id="notice" role="alert" hidden></p>
-    <footer>BookMarkSync 1.1.0 · 纯扩展 · 无本地辅助程序 · 无同步中介</footer>
+    <footer>BookMarkSync 1.2.0 · <span data-i18n="settingsFooter">纯扩展 · 无本地辅助程序 · 无同步中介</span></footer>
   </main>
 </body>
 </html>

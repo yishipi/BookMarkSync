@@ -106,6 +106,32 @@ function hubParticipant(rootDir, label = 'Chrome') {
   return { store, api, engine };
 }
 
+test('初始化票据在读取期间换版或消失时，重读后接入已提交的工作区', async () => {
+  for (const errorName of ['InvalidStateError', 'NotReadableError', 'NotFoundError']) {
+    const dir = new VirtualDirectoryHandle();
+    const exchange = new DirectoryExchange(dir);
+    const winner = { schema: 1, type: 'BookMarkSync', id: crypto.randomUUID() };
+    const claim = `BookMarkSync.init.${winner.id}.json`;
+    await exchange.write(claim, { ticket: 1 });
+    const handle = await dir.getFileHandle(claim);
+    const getFile = handle.getFile.bind(handle);
+    let read = false;
+    handle.getFile = async () => {
+      const file = await getFile();
+      if (read) return file;
+      read = true;
+      return { ...file, async text() {
+        await exchange.write('BookMarkSync.workspace.json', winner);
+        await dir.removeEntry(claim);
+        throw new DOMException('模拟文件快照失效', errorName);
+      } };
+    };
+    assert.equal((await exchange.workspace({ create: true })).id, winner.id);
+    assert.ok(read);
+    assert.deepEqual([...dir.children.keys()], ['BookMarkSync.workspace.json']);
+  }
+});
+
 test('同一总目录下的多工作区隔离同步：个人与工作 Profile 互不串线且可命名', async () => {
   const rootDir = new VirtualDirectoryHandle('BookMarkSyncHub');
   const chromePersonal = hubParticipant(rootDir, 'Chrome · 个人');
@@ -729,6 +755,35 @@ async function setupArchiveResidue() {
   return { root, a, b, predecessor, successor, archive, remove };
 }
 
+test('归档损坏时用完全匹配的有效原件，原件也损坏则拒绝同步', async () => {
+  const { root, b, predecessor, successor, archive } = await setupArchiveResidue();
+  archive.content = JSON.stringify({ ...JSON.parse(archive.content), label: '内容被更改' });
+  const view = await b.engine.configure();
+  assert.equal(view.status.phase, 'preview');
+  assert.equal(view.status.plan.creates, 2);
+  assert.equal(view.status.usesArchivedData, false);
+  assert.equal(view.status.peers.length, 1);
+  assert.ok(root.children.has(predecessor) && root.children.has(successor));
+  (await root.getFileHandle(successor)).content = '{';
+  const failed = await b.engine.run({ preview: true });
+  assert.equal(failed.status.phase, 'error');
+  assert.match(failed.status.message, /内容与记录不一致/);
+  assert.equal(b.api.find('1').children.length, 0);
+});
+
+test('归档其他离线端时复用同步判定，已被替代的损坏前驱不会阻断', async () => {
+  const { root, b, predecessor, successor } = await setupArchiveResidue();
+  const c = hubParticipant(root, '第三端');
+  await c.api.create({ parentId: '1', title: '第三端书签', url: 'https://fixture.example/archive-third' });
+  await start(c);
+  const actor = (await c.engine.load()).actor;
+  const peer = (await b.engine.configure()).status.peers.find(item => item.actor === actor);
+  await b.engine.archivePeer(peer.actor, peer.versions);
+  const archives = await (await root.getDirectoryHandle('backups')).getDirectoryHandle('archived-replicas');
+  assert.ok([...archives.children.keys()].some(name => name.startsWith(`replica-${actor}.`)));
+  assert.ok(root.children.has(predecessor) && root.children.has(successor));
+});
+
 test('损坏前驱被占用时保留后继，清理成功后按顺序移除两者', async () => {
   const { root, b, predecessor, successor, remove } = await setupArchiveResidue();
   const exchange = new DirectoryExchange(root), unreadable = new Map();
@@ -1091,6 +1146,64 @@ test('切换前展示双向内容，取消或预览过期时保留原连接', as
   assert.equal((await new DirectoryExchange(dir, 'work').documents()).length, 1);
 });
 
+test('新旧目录的数据各自有效但合并超限时，原目录、身份与自动同步保留', async () => {
+  const current = new VirtualDirectoryHandle('原目录'), next = new VirtualDirectoryHandle('新目录');
+  const a = hubParticipant(current), b = hubParticipant(next, 'Edge');
+  const long = 'x'.repeat(197000);
+  for (let i = 0; i < 56; i++) {
+    await a.api.create({ parentId: '1', title: `原目录 ${i}`, url: `https://fixture.example/current/${i}/${long}` });
+    await b.api.create({ parentId: '1', title: `新目录 ${i}`, url: `https://fixture.example/next/${i}/${long}` });
+  }
+  await start(a); await start(b);
+  const before = await a.store.get('state');
+  const browser = treeContents(a.api);
+  const directoryKey = `selection:${crypto.randomUUID()}`;
+  await a.store.set(directoryKey, next);
+  const settings = { directoryKey, connection: 'join', expectedWorkspaceId: (await b.engine.load()).config.workspace.id };
+  const first = await a.engine.configure(settings);
+  assert.equal(first.switchPreview.inbound.creates, 56);
+  await assert.rejects(a.engine.configure({ ...settings, switchConsent: first.switchPreview.key }), /20 MiB/);
+  assert.equal(await a.store.get('directory'), current);
+  assert.deepEqual(await a.store.get('state'), before);
+  assert.deepEqual(treeContents(a.api), browser);
+  await a.api.create({ parentId: '2', title: '原目录仍在同步', url: 'https://fixture.example/still-connected' });
+  assert.equal((await a.engine.run()).status.phase, 'ready');
+  const [oldSource] = await new DirectoryExchange(current).documents();
+  assert.equal(oldSource.document.writer, before.actor);
+  assert.ok(Object.values(oldSource.document.records).some(record => record.title?.value === '原目录仍在同步'));
+});
+
+test('副本含相对网址时在写入书签和检查点前拒绝，移除坏副本后可继续', async () => {
+  const root = new VirtualDirectoryHandle(), a = hubParticipant(root);
+  await start(a);
+  const exchange = new DirectoryExchange(root);
+  const remote = freshState('fixture-url-writer');
+  remote.config.workspace = (await a.engine.load()).config.workspace;
+  for (const [i, url] of ['https://fixture.example/valid', 'example.com'].entries()) {
+    changeFields(remote, `fixture-url-node-${i}`, { kind: 'bookmark', title: `样本 ${i}`,
+      url, parent: 'root:toolbar', children: [], deleted: false });
+  }
+  const document = makeDocument(remote, { compact: true });
+  const file = 'replica-fixture-url-writer.json';
+  const saved = await a.engine.load();
+  const mutations = a.api.mutations;
+  await exchange.write(file, document);
+  const invalid = await a.engine.run();
+  assert.equal(invalid.status.phase, 'error');
+  assert.match(invalid.status.message, /书签内容无效/);
+  const after = await a.engine.load();
+  assert.equal(after.pendingApply, null);
+  assert.deepEqual(after.records, saved.records);
+  assert.equal(a.api.mutations, mutations);
+  await root.removeEntry(file);
+  assert.equal((await a.engine.run()).status.phase, 'ready');
+  assert.equal(a.api.mutations, mutations);
+  for (const url of ['javascript:void(0)', 'chrome://bookmarks/', 'edge://favorites/']) {
+    changeFields(remote, 'fixture-url-node-1', { url });
+    assert.doesNotThrow(() => validateDocument(makeDocument(remote, { compact: true }), remote.config.workspace.id));
+  }
+});
+
 test('同名目录且标识相同的两次连接也会使旧选择器失效', async () => {
   const root = new VirtualDirectoryHandle('同名'), target = new VirtualDirectoryHandle('同名');
   const a = hubParticipant(root);
@@ -1160,7 +1273,7 @@ test('backup() 在子目录句柄挂起时按超时退出，不永久阻塞队�
     },
   });
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const promise = exchange.backup('actor-12345678', []);
+  const promise = exchange.backup('actor-12345678', [{ children: [{ children: [] }] }]);
   await waiting;
   t.mock.timers.tick(10000);
   await assert.rejects(promise, error => error.code === 'directory-timeout' && /打开备份目录/.test(error.message));

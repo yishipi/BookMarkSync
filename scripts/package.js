@@ -1,23 +1,30 @@
-import { readdir, readFile, writeFile, mkdir } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { deflateRawSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
-const manifest = JSON.parse(await readFile(path.join(root, 'extension/manifest.json'), 'utf8'));
+const root = await realpath(fileURLToPath(new URL('..', import.meta.url)));
 const output = path.join(root, 'dist');
-await mkdir(output, { recursive: true });
 
-async function files(directory, prefix = '') {
-  const entries = await readdir(directory, { withFileTypes: true });
-  const result = [];
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    const name = prefix + entry.name;
-    if (entry.isDirectory()) result.push(...await files(path.join(directory, entry.name), `${name}/`));
-    else result.push({ name, bytes: await readFile(path.join(directory, entry.name)) });
+// Read only explicitly distributed files, including when building without Git.
+async function releaseFiles() {
+  const list = 'scripts/package-files.json';
+  const readEntry = async name => {
+    const file = path.join(root, name);
+    if (!(await lstat(file)).isFile() || await realpath(file) !== file) {
+      throw new Error(`发布文件必须是仓库内的普通文件：${name}`);
+    }
+    return { name, bytes: await readFile(file) };
+  };
+  const inventory = await readEntry(list);
+  const names = JSON.parse(inventory.bytes);
+  if (!Array.isArray(names) || new Set(names).size !== names.length || !names.includes(list) ||
+    names.some(name => typeof name !== 'string' || !/^[\w./-]+$/.test(name) ||
+      name.split('/').some(part => !part || part === '.' || part === '..'))) {
+    throw new Error('发布文件清单无效。');
   }
-  return result;
+  return Promise.all(names.map(name => name === list ? inventory : readEntry(name)));
 }
 
 const table = Array.from({ length: 256 }, (_, n) => {
@@ -59,22 +66,15 @@ async function zip(name, entries) {
   return `${createHash('sha256').update(bytes).digest('hex')}  ${name}`;
 }
 
-const extensionFiles = await files(path.join(root, 'extension'));
-const readme = { name: 'README.md', bytes: await readFile(path.join(root, 'README.md')) };
-const readmeEn = { name: 'README.en.md', bytes: await readFile(path.join(root, 'README.en.md')) };
-const validation = { name: 'VALIDATION.md', bytes: await readFile(path.join(root, 'VALIDATION.md')) };
-const review = { name: 'REVIEW.md', bytes: await readFile(path.join(root, 'REVIEW.md')) };
-const license = { name: 'LICENSE', bytes: await readFile(path.join(root, 'LICENSE')) };
-const releasing = { name: 'docs/RELEASING.md', bytes: await readFile(path.join(root, 'docs/RELEASING.md')) };
-const extensionHash = await zip(`BookMarkSync-extension-${manifest.version}.zip`, [...extensionFiles, readme, readmeEn, validation, review, license, releasing]);
-const sourceFiles = [...extensionFiles.map(entry => ({ ...entry, name: `extension/${entry.name}` })), readme, readmeEn, validation, review, license, releasing,
-  ...await files(path.join(root, 'scripts'), 'scripts/'), ...await files(path.join(root, 'tests'), 'tests/'),
-  ...await files(path.join(root, '.github'), '.github/'),
-  { name: 'package.json', bytes: await readFile(path.join(root, 'package.json')) },
-  { name: '.gitignore', bytes: await readFile(path.join(root, '.gitignore')) },
-  { name: '.gitattributes', bytes: await readFile(path.join(root, '.gitattributes')) },
-  { name: 'shared/.gitignore', bytes: await readFile(path.join(root, 'shared/.gitignore')) },
-];
+const sourceFiles = await releaseFiles();
+const manifest = JSON.parse(sourceFiles.find(entry => entry.name === 'extension/manifest.json').bytes);
+const publicDocs = new Set(['README.md', 'README.en.md', 'VALIDATION.md', 'REVIEW.md', 'LICENSE', 'docs/RELEASING.md']);
+const extensionFiles = sourceFiles.flatMap(entry => {
+  if (entry.name.startsWith('extension/')) return [{ ...entry, name: entry.name.slice('extension/'.length) }];
+  return publicDocs.has(entry.name) ? [entry] : [];
+});
+await mkdir(output, { recursive: true });
+const extensionHash = await zip(`BookMarkSync-extension-${manifest.version}.zip`, extensionFiles);
 const sourceHash = await zip(`BookMarkSync-source-${manifest.version}.zip`, sourceFiles);
 await writeFile(path.join(output, 'SHA256SUMS.txt'), `${extensionHash}\n${sourceHash}\n`);
 console.log(`已生成扩展包和源码包：${output}`);

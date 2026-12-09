@@ -186,7 +186,7 @@ try {
     await document.getElementById('switch-workspace').onclick();
   })()`);
   const hubPicker = await chrome.evaluate(`document.getElementById('picker-list').innerText`);
-  assert.match(hubPicker, /BookMarkSync\.hub\.json（暂不可用）/);
+  assert.ok(hubPicker.includes(await chrome.evaluate(`chrome.i18n.getMessage('pickerUnavailable', 'BookMarkSync.hub.json')`)));
   assert.match(hubPicker, /健康工作区/);
   const cancelled = await chrome.evaluate(`(async () => {
     const label = document.getElementById('label');
@@ -195,7 +195,8 @@ try {
     let confirmations = 0;
     try {
       window.confirm = () => { confirmations++; return false; };
-      await [...document.querySelectorAll('#picker-list button')].find(button => button.textContent === '加入此工作区').onclick();
+      await [...document.querySelectorAll('#picker-list button')]
+        .find(button => button.textContent === chrome.i18n.getMessage('pickerJoin')).onclick();
       return { prior, after: label.value, confirmations };
     } finally { window.confirm = original; }
   })()`);

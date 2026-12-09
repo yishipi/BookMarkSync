@@ -21,6 +21,8 @@ BookMarkSync 使用 **GitHub Releases** 分发可解压加载的扩展 ZIP、完
 
 以下以 `1.0.2` 为例，实际发布时使用尚未发布过的版本号：
 
+两个 ZIP 都依据 [发布文件清单](../scripts/package-files.json) 生成。新增或重命名需要分发的扩展文件、测试或文档时，同时更新清单。解压源码包后可直接重新打包。
+
 1. 将 `extension/manifest.json` 和 `package.json` 中的 `version` 同时改为 `1.0.2`，更新设置页页脚及本次发布说明。
 2. 在本机完成相关检查和测试，提交变更并推送到 `main`。
 3. 在 Actions 中按下方“从网页手动发布”步骤运行；也可以对这个提交创建版本标签并推送：

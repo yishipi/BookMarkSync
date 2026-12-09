@@ -5,6 +5,14 @@ function signature(parent, kind, title, url) {
   return JSON.stringify([parent, kind, title, url]);
 }
 
+// Upgrade older state from the last observed roots, keeping virtual roots out.
+export function knownPhysicalRoots(state) {
+  return state.nativeRoots ?? Object.fromEntries(ROOTS.map(role => {
+    const root = state.observed?.[role];
+    return [role, (root?.nativeIds || []).filter(id => !root.virtualNativeIds?.includes(id))];
+  }));
+}
+
 // Preserve valid browser identities and record changes outside the current replay.
 export async function captureLocal(state, snapshot, now = Date.now()) {
   const previous = state.observed;
@@ -160,6 +168,12 @@ export async function captureLocal(state, snapshot, now = Date.now()) {
     }
   }
   state.bindings = bindings;
+  // Keep absent physical roots in the inventory even if they were empty.
+  const knownRoots = knownPhysicalRoots(state);
+  state.nativeRoots = Object.fromEntries(ROOTS.map(role => [
+    role, [...knownRoots[role].filter(id => !availableRoots.has(id)),
+      ...(local[role]?.nativeIds || []).filter(id => !local[role].virtualNativeIds.includes(id))],
+  ]));
   state.observed = local;
   return local;
 }

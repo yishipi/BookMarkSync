@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-i18n="popupTitle">BookMarkSync · 快捷状态</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <main class="popup">
+    <header class="head">
+      <div class="status-heading">
+        <span class="dot" id="status-dot"></span>
+        <h1 id="status-title">正在读取状态…</h1>
+        <span class="tag" id="browser-label"></span>
+      </div>
+      <p class="workspace" id="workspace-info"></p>
+      <p class="message" id="status-message" role="status" aria-live="polite"></p>
+    </header>
+    <section class="metrics" aria-label="书签统计" data-i18n-label="metricsLabel">
+      <div><strong id="bookmark-count">—</strong><span data-i18n="metricBookmarks">书签</span></div>
+      <div><strong id="folder-count">—</strong><span data-i18n="metricFolders">文件夹</span></div>
+      <div><strong id="last-sync">—</strong><span data-i18n="metricLastSync">最近同步</span></div>
+    </section>
+    <p id="notice" role="alert" hidden></p>
+    <section class="actions">
+      <button id="sync" class="primary" data-i18n="btnSyncNow" hidden>立即同步</button>
+      <button id="enable" class="primary" data-i18n="btnEnable" hidden>开始自动同步</button>
+      <button id="pause" data-i18n="btnPause" hidden>暂停自动同步</button>
+      <button id="open-grant" class="primary" data-i18n="btnGrant" hidden>恢复目录授权</button>
+      <button id="open-safeguard" class="danger" data-i18n="btnHandleSafeguard" hidden>处理安全拦截</button>
+      <button id="open-options" data-i18n="btnOpenOptions">打开完整设置</button>
+    </section>
+  </main>
+</body>
+</html>

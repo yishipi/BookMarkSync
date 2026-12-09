@@ -8,12 +8,12 @@ Bookmarks stay in local files. The extension needs no sync account or companion 
 
 ## Install
 
-The extension currently has a Simplified Chinese interface. The button names below match what you will see.
+The extension follows your browser language automatically (Simplified Chinese and English).
 
 1. Download `BookMarkSync-extension-<version>.zip` from [Releases](https://github.com/yishipi/BookMarkSync/releases/latest). Extract it to a permanent location and keep that folder.
 2. Open `chrome://extensions/` in Chrome and `edge://extensions/` in Edge. Turn on **Developer mode**, click **Load unpacked**, and select the extracted folder that contains `manifest.json` in each browser.
-3. Open BookMarkSync in each browser. Click **选择目录** (Choose folder), choose the same local folder for exchanging bookmarks, and allow read/write access. Choose **Allow on every visit** if the browser offers it.
-4. Check the merge preview, then click **开始自动同步** (Start automatic sync) in both browsers.
+3. Open BookMarkSync in each browser. Click **Choose folder**, choose the same local folder for exchanging bookmarks, and allow read/write access. Choose **Allow on every visit** if the browser offers it.
+4. Check the merge preview, then click **Start auto sync** in both browsers.
 
 If you install from source, load the repository's `extension` folder.
 
@@ -23,9 +23,10 @@ When upgrading from 1.0.x, update every participant in the workspace to 1.1.0 an
 
 ## Everyday use
 
-- You can close the settings page. Bookmark changes trigger a sync, and the extension checks the other browser every 30 seconds by default. Browser scheduling or sleep can delay checks.
+- You can close the settings page. Click the toolbar icon for a quick status popup to view metrics, run **Sync now**, or **Pause / Resume auto sync**. Bookmark changes trigger a sync, and the extension checks the other browser every 30 seconds by default. Browser scheduling or sleep can delay checks.
 - The first merge keeps bookmarks from both browsers. After that, **deletions also sync to the other browser**.
-- Check **恢复记录** (Recovery) for deleted items or conflicting edits. Before applying changes, the extension saves a backup and keeps the latest 10 per browser in the shared folder's `backups` directory.
+- Built-in **Large deletion safeguard** (50% by default; configurable to 30% / 50% / 80% / Off) blocks incoming or outgoing batches that would delete at least 20 items and meet the threshold ratio, showing a diff preview for explicit confirmation.
+- Use **Recovery records** to search by title, URL, or folder path, filter by type, dismiss conflicts, or restore another version. Use **Backup history and restore** to browse automatic backups (latest 10 healthy snapshots per browser in `backups/`) or import an exported JSON backup, preview changes, and either roll back the full bookmark tree causally or import into a separate recovery folder.
 - To update, replace the extension files in their existing folder, then click **Reload** on the browser's extensions page.
 - If both browsers insert bookmarks between the same two items, the new bookmarks stay between them and each browser's insertion order is preserved. Update the extension in both browsers to use this behavior with your existing shared folder.
 
